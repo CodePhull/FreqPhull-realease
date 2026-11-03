@@ -757,7 +757,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // Listen for backend-ready from main process
   api.onBackendReady(() => {
-    diagLog('backend-ready signal received!', 'ok');
+    diagLog('backend-ready signal received', 'ok');
     onBackendReady();
   });
 
@@ -1131,7 +1131,7 @@ function trSt(txt, type) { document.getElementById('trans-dot').className = 'dot
 async function fetchInfo() {
   const url = document.getElementById('url-in').value.trim();
   if (!url) return;
-  dlSt('Fetching info…', 'spin');
+  dlSt(t('dlFetching'), 'spin');
   document.getElementById('btn-fetch').disabled = true;
   document.getElementById('vid-card').classList.add('hidden');
   try {
@@ -1165,7 +1165,7 @@ async function fetchInfo() {
     document.getElementById('vid-title').textContent = d.title || '(no title)';
     document.getElementById('vid-sub').textContent = [d.channel, d.duration ? fmt2time(d.duration) : ''].filter(Boolean).join(' · ');
     document.getElementById('vid-card').classList.remove('hidden');
-    dlSt('Ready — choose a format and download', 'ok');
+    dlSt(t('dlReady'), 'ok');
 
     // ── Auto-queue (0.1.4) ────────────────────────────────────────
     // Saves a second click: as soon as the info comes back, drop the
@@ -1227,7 +1227,7 @@ function queuePlaylistEntries(pl) {
   if (skipped) parts.push(skipped + ' ' + (t('plSkipped') || 'already in queue'));
   const suffix = parts.length ? ' (' + parts.join(', ') + ')' : '';
   dlSt(
-    (pl.title || 'Playlist') + ' — ' + added + ' ' + (t('plQueued') || 'tracks queued') + suffix,
+    (pl.title || 'Playlist') + ': ' + added + ' ' + (t('plQueued') || 'tracks queued') + suffix,
     (added || nothingToDo) ? 'ok' : 'err'
   );
   showAppNotification(
@@ -1586,7 +1586,7 @@ async function processDlQueue() {
     const { filename, fullPath, historyId } = JSON.parse(e.data);
     document.getElementById('dl-fill').style.width = '100%';
     document.getElementById('dl-prog-lbl').textContent = '' + filename;
-    dlSt('Saved — ' + filename, 'ok');
+    dlSt('Saved: ' + filename, 'ok');
     currentHistId = historyId;
 
     // Update item state in place - keep it in the queue so the user can
@@ -1610,11 +1610,11 @@ async function processDlQueue() {
       await loadAudioBuffer(result.data, filename, historyId);
 
       // Notification with BPM/key - click to jump to analyze
-      showAppNotification('' + filename.slice(0, 30) + ' — ' + (currentBpm || '?') + ' BPM · ' + (currentKey || '?') + ' ' + (currentMode || ''), 'done', () => {
+      showAppNotification('' + filename.slice(0, 30) + ' · ' + (currentBpm || '?') + ' BPM · ' + (currentKey || '?') + ' ' + (currentMode || ''), 'done', () => {
         showTab(document.querySelector('[data-tab="analyze"]'));
       });
     } catch(err) {
-      dlSt('Saved — open Analyze tab to load manually', 'ok');
+      dlSt(t('dlSavedOpenAnalyze'), 'ok');
       showAppNotification('Downloaded: ' + filename.slice(0, 35), 'done');
     }
 
@@ -2088,7 +2088,7 @@ function setupWaveformDrag() {
       diagLog('Drag started with smooth ghost: ' + dragTempPath, 'info');
     } else {
       e.preventDefault();
-      diagLog('Drag cancelled — WAV not ready', 'err');
+      diagLog('Drag cancelled: WAV not ready', 'err');
     }
   });
 
@@ -2238,6 +2238,7 @@ function roundRect(ctx, x, y, w, h, r) {
 function loadAnalyzeFile(e) { if (e.target.files[0]) readForAnalysis(e.target.files[0]); }
 function readForAnalysis(file) {
   currentHistId = null;
+  _setAnalyzeBeat(null);
   // In Electron, dropped/selected files have a .path property with the real disk path
   // This is needed for Python analysis - without it we fall back to JS only
   if (file.path) {
@@ -2245,14 +2246,20 @@ function readForAnalysis(file) {
     diagLog('File path captured: ' + file.path, 'info');
   } else {
     setLastFilePath(null, null);
-    diagLog('No file.path available (browser mode) — will use JS analysis', 'info');
+    diagLog('No file.path available (browser mode), using JS analysis', 'info');
   }
+  // A file that is already in History opens as that track (its beat menu,
+  // notes and saved analysis); any other file still gets the beat menu.
+  const linked = histRowByPath(file.path);
+  const loose = linked ? null : _looseAnalyzeRow(file.path, file.name);
   const rd = new FileReader();
-  rd.onload = ev => loadAudioBuffer(ev.target.result, file.name, null);
+  rd.onload = ev => loadAudioBuffer(ev.target.result, file.name, linked ? linked.id : null, loose);
   rd.readAsArrayBuffer(file);
 }
 
-async function loadAudioBuffer(arrayBuf, name, histId) {
+// looseRow: the beat-menu stand-in for a file that is not in History (see
+// _looseAnalyzeRow); only readForAnalysis passes one.
+async function loadAudioBuffer(arrayBuf, name, histId, looseRow) {
   diagLog('loadAudioBuffer: ' + name + ' size=' + (arrayBuf?.byteLength || arrayBuf?.length || '?'), 'info');
 
   // STOP the global mini player if running - they share output and would
@@ -2327,6 +2334,7 @@ async function loadAudioBuffer(arrayBuf, name, histId) {
     _refreshHistoryRowPlayState();
   }
   document.getElementById('hist-lbl').textContent = histId ? 'Linked to history' : '';
+  _setAnalyzeBeat(histId, looseRow);
   ['bpm','key','dur'].forEach(id => { const el = document.getElementById(id); el.textContent = '…'; el.className = 'm-val dim'; });
   document.getElementById('key-mode').textContent = '—';
   document.getElementById('chord-list').innerHTML = '<div style="font-size:12px;color:var(--hint)">Analyzing…</div>';
@@ -2346,7 +2354,7 @@ async function loadAudioBuffer(arrayBuf, name, histId) {
 
   diagLog('Preparing audio for analysis...', 'info');
   try {
-    dlSt('Converting audio…', 'spin');
+    dlSt(t('dlConverting'), 'spin');
 
     // Find file path
     let filePath = lastFilePath;
@@ -2385,7 +2393,7 @@ async function loadAudioBuffer(arrayBuf, name, histId) {
     if (window._dlIdleHide) { clearTimeout(window._dlIdleHide); window._dlIdleHide = null; }
   } catch(e) {
     diagLog('Decode failed: ' + e.message, 'err');
-    dlSt('Could not decode audio: ' + e.message, 'err');
+    dlSt(t('dlDecodeFailed') + ': ' + e.message, 'err');
     // Show the actionable error as a notification too, so users see it even
     // when the diag panel is collapsed. Truncate the technical bits.
     const msg = e.message || 'Unknown error';
@@ -2716,12 +2724,12 @@ async function runPythonAnalysis(filePath, histId, deep) {
       const j = await r.json();
       if (gen !== _analysisGen) return;   // another track was opened meanwhile
       if (j.cached && j.result) {
-        diagLog('Analysis loaded from cache (instant) — ' + j.result.bpm + ' BPM, ' + j.result.key + ' ' + j.result.mode, 'ok');
+        diagLog('Analysis loaded from cache: ' + j.result.bpm + ' BPM, ' + j.result.key + ' ' + j.result.mode, 'ok');
         j.result._fromCache = true;   // don't re-store what we just read
         applyAnalysisResult(j.result, histId);
         return;
       }
-      diagLog('No analysis cache (' + (j.reason || '?') + ') — running full analysis', 'info');
+      diagLog('No analysis cache (' + (j.reason || '?') + '), running full analysis', 'info');
     } catch { /* backend hiccup — fall through to full analysis */ }
     if (gen !== _analysisGen) return;
   }
@@ -2787,7 +2795,7 @@ async function runPythonAnalysis(filePath, histId, deep) {
       <div style="display:flex;align-items:flex-start;gap:12px;padding:4px 0">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#e84040" stroke-width="2" style="flex-shrink:0;margin-top:2px"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><circle cx="12" cy="16" r="1" fill="#e84040"/></svg>
         <div>
-          <div style="font-size:13px;color:#e84040;font-weight:600;margin-bottom:4px">Analysis failed — check Diagnostic Log</div>
+          <div style="font-size:13px;color:#e84040;font-weight:600;margin-bottom:4px">Analysis failed. Check the Diagnostic Log</div>
           <div style="font-size:12px;color:var(--muted);word-break:break-all">${errMsg.slice(0,200)}</div>
           <div style="font-size:12px;color:var(--hint);margin-top:6px">If transcription fails, open Settings &rarr; AI engines &rarr; Re-run setup.</div>
         </div>
@@ -2804,7 +2812,7 @@ async function runPythonAnalysis(filePath, histId, deep) {
     if (es.readyState === EventSource.CLOSED) return;
     es.close();
     _releaseActive();
-    diagLog('EventSource connection failed — server may be starting up', 'err');
+    diagLog('EventSource connection failed, server may still be starting', 'err');
   };
 }
 
@@ -2847,7 +2855,7 @@ function applyAnalysisResult(result, histId) {
   const candEl = document.getElementById('key-candidates');
   if (candEl) {
     if (candidates.length > 1 && keyConf < 0.5) {
-      candEl.innerHTML = `<div style="font-size:11px;color:var(--hint);margin-top:6px;margin-bottom:3px">LOW CONFIDENCE — verify before using autotune:</div>` +
+      candEl.innerHTML = `<div style="font-size:11px;color:var(--hint);margin-top:6px;margin-bottom:3px">LOW CONFIDENCE: check before using autotune</div>` +
         candidates.map((c,i) => `<span style="display:inline-block;margin:2px 4px 2px 0;padding:3px 8px;border-radius:4px;font-size:12px;font-weight:600;background:${i===0?'var(--white)':'var(--bg4)'};color:${i===0?'#080808':'var(--muted)'};border:1px solid ${i===0?'transparent':'var(--border2)'}">
           ${c.key} ${c.mode} <span style="font-size:10px;opacity:0.7">${c.camelot}</span></span>`).join('');
       candEl.style.display = 'block';
@@ -2922,7 +2930,7 @@ function applyAnalysisResult(result, histId) {
       </div>`).join('');
     const marks = (bs.switches || []).map(sw => {
       const ch = (sw.changes || []).map(c => t('bsChange_' + c)).join(' + ');
-      return `<div class="bs-switch-note"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> ${t('bsSwitchAt')} <b onclick="seekAnalyzerTo(${sw.time_s})" style="cursor:pointer;text-decoration:underline">${fmt2time(sw.time_s)}</b>${ch ? ' — ' + ch : ''} <span style="opacity:.6">(${Math.round(sw.confidence * 100)}%)</span></div>`;
+      return `<div class="bs-switch-note"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> ${t('bsSwitchAt')} <b onclick="seekAnalyzerTo(${sw.time_s})" style="cursor:pointer;text-decoration:underline">${fmt2time(sw.time_s)}</b>${ch ? ' · ' + ch : ''} <span style="opacity:.6">(${Math.round(sw.confidence * 100)}%)</span></div>`;
     }).join('');
     bsHTML = `
       <div class="bs-card">
@@ -5205,6 +5213,19 @@ function subscribeToServerEvents() {
         );
       } catch {}
     });
+    // Round 84: an extension the app doesn't know asked to connect (most
+    // likely Freq.Phull loaded from another folder). Only a click here, in
+    // the app window, lets it in - a website or extension can't approve itself.
+    es.addEventListener('extension-refused', (ev) => {
+      let id = '';
+      try { id = String(JSON.parse(ev.data || '{}').id || ''); } catch {}
+      if (!/^[a-p]{32}$/.test(id)) return;
+      showAppNotification(t('extApproveAsk').replace('{id}', id.slice(0, 8)), 'warn', () => {
+        fetch(API + '/extension/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) })
+          .then((r) => r.ok ? showAppNotification(t('extApproved'), 'done', null, 6000) : r.json().then((j) => showAppNotification(j.error || 'Could not approve', 'err')))
+          .catch(() => {});
+      }, 0);
+    });
     es.addEventListener('engines-repair', (ev) => {
       // Self-healing lifecycle. Quiet by design: a pill-style toast at
       // start, a green one on success. Only failure is loud.
@@ -5266,7 +5287,7 @@ let stockpileFolder = localStorage.getItem('fp_stockpile') || '';
 // Init stockpile display
 (function initStockpile(){
   const el = document.getElementById('stockpile-path');
-  if (el) el.textContent = stockpileFolder || 'Not set — click to choose';
+  if (el) el.textContent = stockpileFolder || 'Not set. Click to choose';
 })();
 
 function toggleSelectMode() {
@@ -5297,8 +5318,8 @@ function toggleSelectMode() {
 }
 
 function toggleCheckAll(checked) {
-  const q = (document.getElementById('hist-search')?.value || '').toLowerCase();
-  const rows = histData.filter(h => !q || (h.title || '').toLowerCase().includes(q) || (h.channel || '').toLowerCase().includes(q));
+  // Exactly what the list shows (search + folder filter), not all history.
+  const rows = histVisibleRows();
   if (checked) {
     rows.forEach(h => selectedIds.add(h.id));
   } else {
@@ -5380,7 +5401,7 @@ async function refreshYtdlpStatus() {
     const inst = j.installed || '?';
     const latest = j.latest;
     if (latest && inst !== latest) el.textContent = 'v' + inst + ' → v' + latest + ' ' + t('ytdlpAvail');
-    else if (latest) el.textContent = 'v' + inst + ' — ' + t('ytdlpUpToDate');
+    else if (latest) el.textContent = 'v' + inst + ' · ' + t('ytdlpUpToDate');
     else el.textContent = 'v' + inst;
     // Round 82: the JS runtime yt-dlp needs for YouTube.
     const js = j.jsRuntime || {};
@@ -5458,7 +5479,7 @@ async function bulkMoveSelected(mode) {
   if (idsToMove.length === 0) {
     showAppNotification(
       alreadyThere.length === 1
-        ? 'Already in stockpile — nothing to move'
+        ? 'Already in Stockpile, nothing to move'
         : 'All ' + alreadyThere.length + ' selected tracks are already in stockpile',
       'info'
     );
@@ -5484,7 +5505,7 @@ async function bulkMoveSelected(mode) {
   const skippedHint = alreadyThere.length
     ? ' (' + alreadyThere.length + ' already there, skipped)'
     : '';
-  status.textContent = 'Moving to ' + folderName + skippedHint + '…';
+  status.textContent = t('spMovingTo').replace('{f}', folderName) + skippedHint + '…';
   count.textContent = '0/' + total;
   current.textContent = '';
   if (btnStock) btnStock.disabled = true;
@@ -5639,7 +5660,7 @@ async function bulkTagSelected() {
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
           <div>
             <div class="setup-title" style="font-size:22px;text-align:left;margin-bottom:2px"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 13.4 13 21l-9-9V4h8l8.6 8.6a1.4 1.4 0 0 1 0 2z"/><circle cx="8" cy="8" r="1.5"/></svg> Tag ${selectedIds.size} track${selectedIds.size === 1 ? '' : 's'}</div>
-            <div style="font-size:12px;color:var(--muted)">Pick a folder — selected tracks will be tagged into it</div>
+            <div style="font-size:12px;color:var(--muted)">Pick a folder. Selected tracks will be tagged into it</div>
           </div>
           <button class="btn xs" onclick="window._bulkTagResolve(null)"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
         </div>
@@ -5727,7 +5748,7 @@ async function bulkDeleteSelected() {
   const n = selectedIds.size;
   const ok = await confirmModal({
     title: `Delete ${n} track${n === 1 ? '' : 's'} from history?`,
-    message: `This removes ${n === 1 ? 'the entry' : 'these entries'} from your history list. The actual audio file${n === 1 ? '' : 's'} on disk ${n === 1 ? 'is' : 'are'} NOT deleted — only the history record. To delete files on disk, use your file manager.`,
+    message: `This removes ${n === 1 ? 'the entry' : 'these entries'} from your history list. The actual audio file${n === 1 ? '' : 's'} on disk ${n === 1 ? 'is' : 'are'} NOT deleted, only the history record. To delete files on disk, use your file manager.`,
     okLabel: 'Delete',
     cancelLabel: 'Cancel',
   });
@@ -6099,7 +6120,7 @@ function renderDuplicateFinder(data) {
     return `
       <div style="margin-bottom:14px;padding:12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <div style="font-size:12px;color:var(--muted)">${t('dupGroupWord')} ${gi + 1} — ${g.count} ${g.count === 1 ? t('dupOne') : t('dupMany')}</div>
+          <div style="font-size:12px;color:var(--muted)">${t('dupGroupWord')} ${gi + 1} · ${g.count} ${g.count === 1 ? t('dupOne') : t('dupMany')}</div>
           <button class="btn xs danger" onclick="deleteDuplicateGroup(${gi})"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg> ${t('dupDeleteChecked')}</button>
         </div>
         ${rowsHTML}
@@ -6507,10 +6528,10 @@ async function runEngineVerify(btn) {
     const v = await r.json();
     if (v.ok) {
       const vers = v.tiers && v.tiers.core && v.tiers.core.modules && v.tiers.core.modules.numpy;
-      showAppNotification(t('verifyAllOk') + (v.python ? ' — Python ' + v.python : ''), 'done', null, 5000);
+      showAppNotification(t('verifyAllOk') + (v.python ? ' · Python ' + v.python : ''), 'done', null, 5000);
     } else if (v.broken_packages && v.broken_packages.length) {
       showAppNotification(
-        t('verifyBroken') + ': ' + v.broken_packages.join(', ') + ' — ' + t('verifyClickRepair'),
+        t('verifyBroken') + ': ' + v.broken_packages.join(', ') + '. ' + t('verifyClickRepair'),
         'warn',
         async () => {
           showAppNotification(t('selfHealStart'), 'info', null, 4000);
@@ -6599,7 +6620,7 @@ async function openSimilarTracks(historyId) {
           <div style="font-size:10px;color:var(--hint)">${badges}${reasons ? ' · ' + reasons : ''}</div>
         </div>
         <span style="font-size:12px;font-weight:600;color:${pct >= 70 ? '#e8e8e8' : 'var(--muted)'}">${pct}%</span>
-        <button class="btn xs" onclick="playFromHistory(${rr.id})" title="${t('histFavorite') ? '' : ''}▶">▶</button>
+        <button class="btn xs" onclick="playFromHistory(${rr.id})" title="${escapeHtml(t('simPlay') || 'Play')}" aria-label="${escapeHtml(t('simPlay') || 'Play')}">${uiIcon('play', true)}</button>
         <button class="btn xs" onclick="document.getElementById('similar-modal').style.display='none';loadFromHistory(${rr.id})">${t('simOpen')}</button>
       </div>`;
     }).join('');
@@ -6619,7 +6640,7 @@ async function startFingerprintBackfill() {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     const prog = document.getElementById('dup-backfill-progress');
-    if (prog) prog.textContent = `Started — ${j.queued} queued`;
+    if (prog) prog.textContent = `Started: ${j.queued} queued`;
     showAppNotification(t('tBackfillStarted').replace('{n}', j.queued), 'info');
     // Reuse the main /events connection instead of opening a second one.
     // Two EventSources to the same endpoint means the server broadcasts
@@ -6631,7 +6652,7 @@ async function startFingerprintBackfill() {
         if (data.state === 'progress' || data.state === 'start') {
           if (prog) prog.textContent = `${data.done}/${data.total} hashed…`;
         } else if (data.state === 'complete') {
-          if (prog) prog.textContent = `Complete — ${data.done}/${data.total}`;
+          if (prog) prog.textContent = `Complete: ${data.done}/${data.total}`;
           showAppNotification(t('tBackfillDone').replace('{n}', data.done), 'done');
           // Detach this listener; one-shot
           if (window._es) window._es.removeEventListener('fingerprint-backfill', handler);
@@ -6780,7 +6801,14 @@ function requestRenderHistory(){
   _renderHistoryQueued = true;
   requestAnimationFrame(() => {
     _renderHistoryQueued = false;
-    try { _renderHistoryImpl(); } catch (e) { console.error('renderHistory crashed:', e); }
+    // A crash here freezes History, so it goes to the app log and the error
+    // reports too (it used to reach only the DevTools console, which is how
+    // the tagsByHist break went unseen).
+    try { _renderHistoryImpl(); } catch (e) {
+      console.error('renderHistory crashed:', e);
+      try { diagLog('History render failed: ' + (e && e.message), 'err'); } catch {}
+      try { _reportUiError('crash', 'History render failed: ' + (e && e.message), { stack: e && e.stack ? String(e.stack) : null }); } catch {}
+    }
   });
 }
 // Keep the public name backward-compatible so existing call sites
@@ -6898,6 +6926,54 @@ window._thumbFail = function(img) {
 // Right-click context menu on history rows. Standard set of
 // quick actions so users don't have to hunt through tabs. Built fresh
 // per right-click and removed on any outside interaction.
+// Line icons for menus and buttons, drawn like every other icon in the app
+// (14px, 1.8 stroke, currentColor). They replaced emoji (🛒 👤 📁 🔗 ...),
+// which Windows draws in colour and which read as generated filler.
+const _UI_ICON_PATHS = {
+  analyze:    '<path d="M2 12h3l3-8 4 16 3-8h7"/>',
+  stems:      '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  transcribe: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+  convert:    '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+  cart:       '<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>',
+  user:       '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+  play:       '<polygon points="6 4 20 12 6 20 6 4"/>',
+  heart:      '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>',
+  copy:       '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  link:       '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  folder:     '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  trash:      '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  external:   '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
+  globe:      '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+  move:       '<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>',
+};
+// filled: solid shape (a favourited heart, a play triangle).
+function uiIcon(name, filled) {
+  const p = _UI_ICON_PATHS[name];
+  if (!p) return '';
+  return '<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') +
+    '" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + p + '</svg>';
+}
+
+// The key the producer states for a beat ("KEY: F# min" in the YouTube
+// description or title), shown in Beat options next to what the analysis
+// found. Read by the server with the producer's links (findStatedKey);
+// cached here per track: the object, or null when the producer gave none.
+const _statedKeyCache = new Map();
+const _KEY_PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+function _keyPc(note) {
+  const n = String(note || '');
+  if (!(n[0] in _KEY_PC)) return null;
+  return (_KEY_PC[n[0]] + (n[1] === '#' ? 1 : n[1] === 'b' ? 11 : 0)) % 12;
+}
+function statedKeyText(k, row) {
+  let s = t('statedKey').replace('{k}', k.note + ' ' + modeLabel(k.mode));
+  if (row && row.key_note) {
+    const same = _keyPc(row.key_note) === _keyPc(k.note) && row.key_mode === k.mode;
+    s += ' · ' + (same ? t('statedKeySame') : t('statedKeyDetected').replace('{k}', row.key_note + ' ' + modeLabel(row.key_mode)));
+  }
+  return s;
+}
+
 let _historyCtxMenuEl = null;
 function _closeHistoryCtxMenu() {
   if (_historyCtxMenuEl) {
@@ -6907,23 +6983,34 @@ function _closeHistoryCtxMenu() {
     window.removeEventListener('resize', _closeHistoryCtxMenu);
   }
 }
-function showHistoryContextMenu(ev, id) {
-  ev.preventDefault();
-  ev.stopPropagation();
+// opts.from === 'analyze' (Round 84): the same menu for the track open in
+// the Analyzer, from a right-click on its player/results or the "Beat"
+// button - producer links first, no "Open in Analyze", no remove.
+// opts.anchor: an element to drop the menu under instead of the pointer.
+function showHistoryContextMenu(ev, id, opts) {
+  opts = opts || {};
+  const inAnalyze = opts.from === 'analyze';
+  if (ev) { ev.preventDefault(); ev.stopPropagation(); }
   _closeHistoryCtxMenu();
-  const row = histData.find(h => h.id === id);
+  const row = histRowById(id);
   if (!row) return;
+  const loose = !!row.loose;   // a file opened in the Analyzer that is not in History
 
+  // Round 82: credit the producer. buy_url: link found in the YouTube
+  // description; '' = none; null = not looked up yet (older downloads).
+  const producerItems = [
+    ...(row.buy_url ? [{ ico: 'cart', label: t('ctxBuyBeat') + ' (' + _hostOfUrl(row.buy_url) + ')', act: () => openExternalLink(row.buy_url) }]
+      : (row.buy_url == null && row.youtube_url) ? [{ ico: 'cart', label: t('ctxBuyBeat') + '…', act: () => buyBeatFromHistory(id) }] : []),
+    ...(row.youtube_url ? [{ ico: 'user', label: t('ctxAboutProducer'), act: () => openProducerAbout(id) }] : []),
+    ...(row.youtube_url ? [{ ico: 'play', label: t('ctxOpenYoutube'), act: () => openExternalLink(row.youtube_url) }] : []),
+  ];
   const items = [
-    { label: t('ctxOpenAnalyze')   || 'Open in Analyze',     act: () => loadFromHistory(id) },
-    { label: t('ctxSendStems')     || 'Send to Stem Separator', act: () => sendHistoryToStems(id) },
-    { label: t('ctxSendTranscribe')|| 'Send to Transcribe',  act: () => sendHistoryToTranscribe(id) },
-    { label: t('ctxSendConvert'),                             act: () => sendHistoryToConvert(id) },
-    // Round 82: credit the producer. buy_url: link found in the YouTube
-    // description; '' = none; null = not looked up yet (older downloads).
-    ...(row.buy_url ? [{ label: t('ctxBuyBeat') + ' (' + _hostOfUrl(row.buy_url) + ')', act: () => openExternalLink(row.buy_url) }]
-      : (row.buy_url == null && row.youtube_url) ? [{ label: t('ctxBuyBeat') + '…', act: () => buyBeatFromHistory(id) }] : []),
-    ...(row.youtube_url ? [{ label: t('ctxAboutProducer'), act: () => openProducerAbout(id) }] : []),
+    ...(inAnalyze ? [{ head: true, label: row.title || '', sub: row.channel || '' }, ...producerItems, ...(producerItems.length ? [{ sep: true }] : [])] : []),
+    ...(inAnalyze ? [] : [{ ico: 'analyze', label: t('ctxOpenAnalyze')   || 'Open in Analyze',     act: () => loadFromHistory(id) }]),
+    { ico: 'stems', label: t('ctxSendStems')     || 'Send to Stem Separator', act: () => sendHistoryToStems(id) },
+    { ico: 'transcribe', label: t('ctxSendTranscribe')|| 'Send to Transcribe',  act: () => sendHistoryToTranscribe(id) },
+    { ico: 'convert', label: t('ctxSendConvert'),                             act: () => sendHistoryToConvert(id) },
+    ...(inAnalyze ? [] : producerItems),
     { sep: true },
     // Round 80: two items in this menu had never worked.
     //  - Favorite called a "toggle history favorite" function that does not
@@ -6935,10 +7022,10 @@ function showHistoryContextMenu(ev, id) {
     //    downloaded from a link seconds earlier.
     // tools/test-history-ctxmenu-r80.js checks every row field and function
     // this menu uses against what actually exists.
-    { label: row.is_favorite ? (t('ctxUnfavorite') || 'Unfavorite') : (t('ctxFavorite') || 'Favorite'),
-      act: () => toggleFavorite(id) },
-    { label: t('ctxCopyTitle')     || 'Copy title',          act: () => navigator.clipboard.writeText(row.title || '').then(() => showAppNotification(t('copied') || 'Copied', 'ok', null, 1500)) },
-    { label: t('ctxCopyUrl')       || 'Copy source URL',     act: () => {
+    ...(loose ? [] : [{ ico: 'heart', filled: !!row.is_favorite, label: row.is_favorite ? (t('ctxUnfavorite') || 'Unfavorite') : (t('ctxFavorite') || 'Favorite'),
+      act: () => toggleFavorite(id) }]),
+    { ico: 'copy', label: t('ctxCopyTitle')     || 'Copy title',          act: () => navigator.clipboard.writeText(row.title || '').then(() => showAppNotification(t('copied') || 'Copied', 'ok', null, 1500)) },
+    { key: 'copyUrl', ico: 'link', label: t('ctxCopyUrl') || 'Copy source URL', act: () => {
         const url = (row.youtube_url || '').trim();
         // Tracks added from disk (watch folder, drag-in) genuinely have no
         // link - say so accurately rather than implying something was lost.
@@ -6947,32 +7034,56 @@ function showHistoryContextMenu(ev, id) {
           .then(() => showAppNotification(t('copied') || 'Copied', 'ok', null, 1500))
           .catch(() => showAppNotification(t('copyFailed') || 'Could not copy to the clipboard', 'err'));
       } },
-    { label: t('ctxShowFolder')    || 'Show in folder',      act: () => {
+    { ico: 'folder', label: t('ctxShowFolder')    || 'Show in folder',      act: () => {
         // Used to fire and forget: a moved or deleted file made the server
         // 404 and the click appeared to do nothing at all.
         fetch(API + '/open-folder?path=' + encodeURIComponent((row.file_path || '').replace(/[\\/][^\\/]+$/, '')))
           .then((r) => { if (!r.ok) showAppNotification(t('folderMissing') || 'That folder no longer exists - the file may have been moved', 'err'); })
           .catch(() => showAppNotification(t('folderMissing') || 'That folder no longer exists - the file may have been moved', 'err'));
       } },
-    { sep: true },
-    { label: t('ctxRemove') || 'Remove from history', danger: true, act: () => deleteHistory(id) },
-  ];
+    ...(inAnalyze ? [] : [{ sep: true },
+      { ico: 'trash', label: t('ctxRemove') || 'Remove from history', danger: true, act: () => deleteHistory(id) }]),
+  ].filter(it => !(loose && it.key === 'copyUrl'));   // a loose file never has a source link
 
   const m = document.createElement('div');
-  m.className = 'hist-ctx-menu';
+  m.className = 'hist-ctx-menu' + (inAnalyze ? ' an-beat-menu' : '');
   m.setAttribute('role', 'menu');
   m.innerHTML = items.map((it, i) =>
     it.sep
       ? '<div class="hist-ctx-sep"></div>'
-      : '<button type="button" class="hist-ctx-item' + (it.danger ? ' danger' : '') + '" data-i="' + i + '" role="menuitem">' + escapeHtml(it.label) + '</button>'
+      : it.head
+      ? '<div class="hist-ctx-head"><div class="hist-ctx-head-t">' + escapeHtml(it.label) + '</div>' +
+        (it.sub ? '<div class="hist-ctx-head-s">' + escapeHtml(it.sub) + '</div>' : '') +
+        (inAnalyze && !loose ? '<div class="hist-ctx-head-k"></div>' : '') + '</div>'
+      : '<button type="button" class="hist-ctx-item' + (it.danger ? ' danger' : '') + '" data-i="' + i + '" role="menuitem">' +
+        '<span class="hist-ctx-ico" aria-hidden="true">' + uiIcon(it.ico, it.filled) + '</span>' + escapeHtml(it.label) + '</button>'
   ).join('');
   document.body.appendChild(m);
   _historyCtxMenuEl = m;
 
+  // Beat options: the producer's key, filled in when known. The first time
+  // for a track this asks the server, which reads the description once and
+  // remembers it; a track with no stated key shows no line at all.
+  const keyEl = m.querySelector('.hist-ctx-head-k');
+  if (keyEl) {
+    const fill = (k) => { if (k) keyEl.textContent = statedKeyText(k, row); else keyEl.remove(); };
+    if (_statedKeyCache.has(id)) fill(_statedKeyCache.get(id));
+    else {
+      keyEl.textContent = t('statedKeyLooking');
+      fetchProducerInfo(id)
+        .then((j) => { _statedKeyCache.set(id, j.statedKey || null); if (_historyCtxMenuEl === m) fill(j.statedKey || null); })
+        .catch(() => { if (_historyCtxMenuEl === m) keyEl.remove(); });   // not remembered: may work next time
+    }
+  }
+
   // Position - clamp to viewport.
   const pad = 4;
   const r = m.getBoundingClientRect();
-  let x = ev.clientX, y = ev.clientY;
+  let x = ev ? ev.clientX : 0, y = ev ? ev.clientY : 0;
+  if (opts.anchor) {
+    const a = opts.anchor.getBoundingClientRect();
+    x = a.right - r.width; y = a.bottom + 4;
+  }
   if (x + r.width + pad > window.innerWidth)  x = window.innerWidth - r.width - pad;
   if (y + r.height + pad > window.innerHeight) y = window.innerHeight - r.height - pad;
   m.style.left = Math.max(pad, x) + 'px';
@@ -7011,6 +7122,51 @@ function showHistoryContextMenu(ev, id) {
   window.addEventListener('resize', _closeHistoryCtxMenu);
 }
 
+// ── Analyzer: the beat's menu (Round 84) ─────────────────────────────────
+// "On the ANALYSER page find a good way to add those right click options
+// with Open beat maker buy beats, open youtube page and all that so its
+// easy access". Right-click anywhere on the player or the result cards, or
+// the "Beat" button in the player header. Its own id, not currentHistId:
+// a finished download also sets that while the Analyzer may show another
+// track.
+// Round 84 follow-up ("You missed the options in analyse page they are not
+// here"): the menu used to exist only for a track opened from History or a
+// download. A file dropped in or picked with Open file never had it, even
+// when that file IS in History. Now a dropped file is matched to its History
+// row by path, and a file that is not in History still gets the menu with
+// what works on a bare file (send to Stems / Transcribe / Convert, copy
+// title, show in folder) through a stand-in row with the id 'file'.
+let analyzeBeatId = null;
+let _analyzeLooseRow = null;
+function histRowById(id) {
+  return histData.find(h => h.id === id) || (_analyzeLooseRow && _analyzeLooseRow.id === id ? _analyzeLooseRow : null);
+}
+function _normFilePath(p) { return String(p || '').replace(/[\\/]+/g, '|').toLowerCase(); }
+function histRowByPath(p) {
+  if (!p) return null;
+  const n = _normFilePath(p);
+  return histData.find(h => h.file_path && _normFilePath(h.file_path) === n) || null;
+}
+function _looseAnalyzeRow(p, name) {
+  return p ? { id: 'file', loose: true, title: String(name || p.split(/[/\\]/).pop()).replace(/\.[^.]+$/, ''),
+    channel: '', youtube_url: '', buy_url: '', file_path: p, is_favorite: 0 } : null;
+}
+function _setAnalyzeBeat(histId, looseRow) {
+  _analyzeLooseRow = histId ? null : (looseRow || null);
+  analyzeBeatId = histId || (_analyzeLooseRow ? _analyzeLooseRow.id : null);
+  const b = document.getElementById('an-beat-btn');
+  if (b) b.classList.toggle('hidden', !analyzeBeatId);
+}
+function openAnalyzeBeatMenu(btn) {
+  if (analyzeBeatId) showHistoryContextMenu(null, analyzeBeatId, { from: 'analyze', anchor: btn });
+}
+document.addEventListener('contextmenu', (e) => {
+  if (!analyzeBeatId || !e.target.closest) return;
+  if (!e.target.closest('#player-card, #metrics-wrap')) return;
+  if (e.target.closest('input, textarea, select')) return;   // keep copy/paste there
+  showHistoryContextMenu(e, analyzeBeatId, { from: 'analyze' });
+});
+
 // Helper actions called by context menu (History and Stockpile rows).
 // Round 82: "Send to Stem Separator" and "Send to Transcribe" never worked.
 // They called switchTab(), stageStemsFromPath() and stageTranscribeFromPath(),
@@ -7018,7 +7174,7 @@ function showHistoryContextMenu(ev, id) {
 // ... Drop the file there" without switching or loading anything. They now
 // load the track for real; "Send to Convert" is new.
 function _histRowWithFile(id) {
-  const row = histData.find(h => h.id === id);
+  const row = histRowById(id);
   if (!row || !row.file_path) { showAppNotification(t('sendNoFile'), 'info'); return null; }
   return row;
 }
@@ -7048,7 +7204,7 @@ async function sendHistoryToTranscribe(id) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const blob = await r.blob();
     const name = row.file_path.split(/[/\\]/).pop();
-    stageTranscribeFile(new File([blob], name, { type: blob.type || 'audio/mpeg' }), id);
+    stageTranscribeFile(new File([blob], name, { type: blob.type || 'audio/mpeg' }), row.loose ? null : id);
   } catch (e) {
     trSt('', '');
     showAppNotification(t('sendFailed') + ': ' + e.message, 'err');
@@ -7056,7 +7212,7 @@ async function sendHistoryToTranscribe(id) {
 }
 function sendHistoryToConvert(ids) {
   const list = (Array.isArray(ids) ? ids : [ids])
-    .map(id => histData.find(h => h.id === id))
+    .map(id => histRowById(id))
     .filter(h => h && h.file_path)
     .map(h => ({ path: h.file_path, name: h.file_path.split(/[/\\]/).pop() }));
   if (!list.length) return showAppNotification(t('sendNoFile'), 'info');
@@ -7070,8 +7226,12 @@ function bulkSendToConvert() {
   toggleSelectMode();
 }
 
-function _renderHistoryImpl(){
-  const q=(document.getElementById('hist-search')?.value||'').toLowerCase(),list=document.getElementById('hist-list');
+// The rows the History list shows: search box AND the folder/favorites
+// filter. Round 84: the one definition used by the list, Select All and the
+// play list (Select All and playFromHistory each had their own copy that
+// only looked at the search box, so a folder filter was ignored by both).
+function histVisibleRows() {
+  const q=(document.getElementById('hist-search')?.value||'').toLowerCase();
   // Category filter - drives a virtual subset of histData based on the
   // user's selection in the "Filter by folder" dropdown. Supported values:
   //   all              → no filter (default)
@@ -7100,7 +7260,28 @@ function _renderHistoryImpl(){
   };
   const matchesSearch = (h) =>
     !q || (h.title || '').toLowerCase().includes(q) || (h.channel || '').toLowerCase().includes(q);
-  const allRows = histData.filter(h => matchesSearch(h) && matchesFilter(h));
+  return histData.filter(h => matchesSearch(h) && matchesFilter(h));
+}
+
+// The playback started from History follows what History shows now.
+function histFollowPlayList(rows) {
+  // Never allowed to break the list it is called from.
+  try {
+  if (analyzePlaylist && analyzePlaylist.source === 'history') analyzePlaylist = retargetPlayList(analyzePlaylist, rows);
+  if (globalPlayer && globalPlayer.context && globalPlayer.context.source === 'history') globalPlayer.context = retargetPlayList(globalPlayer.context, rows);
+  } catch (e) { console.warn('histFollowPlayList', e); }
+}
+
+function _renderHistoryImpl(){
+  const q=(document.getElementById('hist-search')?.value||'').toLowerCase(),list=document.getElementById('hist-list');
+  const filterVal = document.getElementById('hist-filter')?.value || 'all';
+  // rowFingerprint below needs the folder tags. Round 84 moved the filter
+  // into histVisibleRows() and this went with it: every refresh after the
+  // first render threw here and History froze until a restart
+  // (tools/test-history-refresh-render-r84.js).
+  const tagsByHist = window.histTagsByHistoryId || {};
+  const allRows = histVisibleRows();
+  histFollowPlayList(allRows);
   _updateHistSearchCount(allRows.length, histData.length);
   // Round 82: only the first _histRenderLimit rows go into the page; more
   // are added as the list is scrolled (see HISTORY PAGING). A new search or
@@ -7121,11 +7302,11 @@ function _renderHistoryImpl(){
   if (!rows.length) {
     // Tailor the empty message to what the user is doing - searching,
     // filtering, or just has no history yet. Easier to diagnose.
-    let empty = 'No history yet — download a track to get started';
+    let empty = 'No history yet. Download a track to get started';
     if (q && filterVal !== 'all') empty = 'No matching tracks in this filter';
     else if (q) empty = 'No matching tracks';
-    else if (filterVal === 'untagged') empty = 'All tracks are tagged. Nice!';
-    else if (filterVal === 'favorites') empty = 'No favorites yet — click the heart on a track';
+    else if (filterVal === 'untagged') empty = 'All tracks are tagged.';
+    else if (filterVal === 'favorites') empty = 'No favorites yet. Click the heart on a track';
     else if (filterVal.startsWith('folder:')) empty = 'No tracks in this folder yet';
     list.innerHTML = '<div class="hist-empty">' + empty + '</div>';
     return;
@@ -7426,10 +7607,7 @@ function playFromHistory(historyId) {
     showAppNotification('' + (t('spFileMissing') || 'File path missing'), 'err');
     return;
   }
-  const q = (document.getElementById('hist-search')?.value || '').toLowerCase();
-  const visible = histData.filter(h => !q ||
-    (h.title || '').toLowerCase().includes(q) ||
-    (h.channel || '').toLowerCase().includes(q));
+  const visible = histVisibleRows();
   const idx = visible.findIndex(h => h.id === historyId);
   // Set the Analyzer playlist context BEFORE loading. The mini player's
   // prev/next will walk this list to navigate, keeping all playback in the
@@ -7438,7 +7616,7 @@ function playFromHistory(historyId) {
   if (shuffleMode && analyzeMirrorActive && currentHistId && currentHistId !== historyId) {
     shuffleBackPush(shuffleBack, currentHistId);
   }
-  analyzePlaylist = { tracks: visible, index: idx >= 0 ? idx : 0 };
+  analyzePlaylist = { source: 'history', tracks: visible, index: idx >= 0 ? idx : 0 };
 
   // FAST PATH: this track is already loaded in the Analyzer. Just toggle
   // playback - don't reload the file (that would reset pauseOff to 0 and
@@ -8952,7 +9130,7 @@ function renderStemPlayers(result) {
   // the same server racing against MediaElementSource binding). One file
   // at a time is plenty fast (~50ms per stem at local server speed).
   loadStemsSerially(stems).then(() => {
-    diagLog('All stems loaded — waveforms painted', 'ok');
+    diagLog('All stems loaded, waveforms drawn', 'ok');
   }).catch(err => {
     diagLog('Stem load failed: ' + err.message, 'err');
   });
@@ -9092,14 +9270,10 @@ async function loadOneStem(i, s) {
   const entry = sepAudioMap[i];
   if (!entry) return;  // mixer was torn down while we were fetching
 
-  // Cache the raw WAV bytes on the entry. The mini-DAW needs Web Audio
-  // AudioBuffers (not MediaElementSource bindings) to schedule
-  // BufferSourceNodes against the timeline; we lazily build those when the
-  // DAW opens via parseWAV. Holding ArrayBuffers here is OK - typical stem
-  // is 25-40 MB, 6 stems × 35 MB ≈ 210 MB, well within Electron renderer
-  // memory budget on Windows. Cleared in teardownStemsView when the user
-  // closes the results screen.
-  entry.rawWavBytes = arrayBuf;
+  // The raw WAV bytes are NOT kept on the entry (Round 84: they were, for
+  // as long as the stems stayed loaded - 180-530 MB per separated track on
+  // the developer's disk - next to the Blob below that holds the same
+  // bytes). The mini-DAW reads them back from entry.blobUrl when it opens.
 
   // Compute peaks DIRECTLY from the WAV bytes - NEVER call decodeAudioData.
   // We've confirmed decodeAudioData hangs the renderer thread on Windows
@@ -10323,7 +10497,7 @@ function clearMasterReference() {
   const clearBtn = document.getElementById('master-ref-clear');
   const fileInput = document.getElementById('master-ref-file');
   if (drop) drop.classList.remove('has-file');
-  if (label) label.textContent = 'Drop a reference track or click to pick';
+  if (label) label.textContent = t('uiDropRef');
   if (clearBtn) clearBtn.classList.add('hidden');
   if (fileInput) fileInput.value = '';  // reset so re-picking same file works
 }
@@ -10666,7 +10840,7 @@ async function loadSepHistory() {
         <div class="sep-hist-row" onclick="openSepHistoryEntry(${row.id})">
           <div class="sep-hist-info">
             <div class="sep-hist-title">${escapeHtml(row.title || 'Untitled')}</div>
-            <div class="sep-hist-meta">${escapeHtml(stemNames)}${stemNames ? ' — ' : ''}${escapeHtml(meta)}</div>
+            <div class="sep-hist-meta">${escapeHtml(stemNames)}${stemNames ? ' · ' : ''}${escapeHtml(meta)}</div>
           </div>
           <button class="btn xs" onclick="openSepHistoryFolder(${row.id},event)" title="${t('sepOpenFolder') || 'Open folder'}"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
           <button class="btn xs danger" onclick="event.stopPropagation();deleteSepHistory(${row.id})" title="${t('remove')}"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
@@ -11487,6 +11661,11 @@ const T = {
     ctxSendConvert:'Send to Convert',
     ctxBuyBeat:'Buy this beat',
     ctxAboutProducer:'About the beatmaker',
+    statedKey:"Producer's key: {k}", statedKeySame:'matches the analysis', statedKeyDetected:'analysis says {k}',
+    statedKeyLooking:"Looking for the producer's key…",
+    ctxOpenYoutube:'Open the YouTube page',
+    anBeatBtn:'Beat options',
+    anBeatBtnTip:'Buy the beat, the producer\'s links, YouTube, send to Stems, Transcribe or Convert - or right-click anywhere here',
     buyLooking:'Looking for the purchase link…',
     buyNone:'No purchase link in this video\'s description',
     buyLookupFailed:'Could not read the video description',
@@ -11579,6 +11758,8 @@ const T = {
     extBundledLbl:'In this app', extInstalledLbl:'Your copy',
     extAutoUpdated:'Extension updated',
     extRestartChrome:'Restart Chrome to apply.',
+    extApproveAsk:'A browser extension (id {id}…) asked to connect. If you just loaded the Freq.Phull extension, click here to allow it. Otherwise ignore this.',
+    extApproved:'Extension allowed. Reopen its panel.',
     extChecking:'Checking...',
     extNotInstalled:'No installed copy yet - use Get the extension first',
     extUpToDate:'Extension is up to date',
@@ -11628,7 +11809,7 @@ const T = {
 
     // ── Auto-tag opt-out (0.2.2) ──
     autoTagName:'Auto-tag downloads',
-    autoTagDesc:"After each download, scan the title against your Stockpile folders' artist seeds and tag matches automatically. Turn OFF to keep new downloads completely untagged — you'll handle organization manually, or in batches via Auto-organize. (Disabling this also turns Auto-send into a no-op, since there's no tag to act on.)",
+    autoTagDesc:"After each download, scan the title against your Stockpile folders' artist seeds and tag matches automatically. Turn OFF to keep new downloads completely untagged. You'll handle organization manually, or in batches via Auto-organize. (Disabling this also turns Auto-send into a no-op, since there's no tag to act on.)",
     autoTagOnNotif:'Auto-tag ON - downloads will be matched to folders by artist',
     autoTagOffNotif:'Auto-tag OFF - downloads stay untagged, organize manually',
 
@@ -11644,7 +11825,7 @@ const T = {
 
     // ── 0.1.1 features ──
     watchName:'Watch stockpile folder',
-    watchDesc:"Monitor the stockpile root for new audio files dropped in from anywhere (Explorer, other apps, network drives). New files are imported into the library, fingerprinted, and auto-matched automatically — combined with Auto-send they get filed into the right folder without you touching anything.",
+    watchDesc:"Monitor the stockpile root for new audio files dropped in from anywhere (Explorer, other apps, network drives). New files are imported into the library, fingerprinted, and auto-matched automatically. Combined with Auto-send, they get filed into the right folder without you touching anything.",
     watchOnNotif:'Watching stockpile folder - new audio gets imported automatically',
     watchOffNotif:'Watch folder off',
     ytdlpAvail:'update available - click to install',
@@ -11663,7 +11844,7 @@ const T = {
     simTitle:'Similar tracks',
     simLooking:'Comparing fingerprints, mood, BPM and key…',
     simNone:'No similar tracks found. More tracks need fingerprints or analysis - run the backfill in Find duplicates, or analyze more of your library.',
-    simOpen:'Open',
+    simOpen:'Open', simPlay:'Play',
     simReason_sound:'sound', simReason_mood:'mood', simReason_bpm:'BPM', simReason_key:'key',
 
     // ── i18n sweep batch 2 (0.1.0) ──
@@ -11689,7 +11870,7 @@ const T = {
     dupDeleteMsg:'Removes the selected entries from your history. The actual audio files on disk are NOT deleted - only the history records. To free disk space, delete the files in your file manager afterward.',
     deletedWord:'Deleted',
     fixFilesConfirmTitle:'Fix file locations?',
-    fixFilesConfirmMsg:"Scans every tagged track and moves any whose files aren't in their primary folder on disk. Files are never deleted — only moved into place.",
+    fixFilesConfirmMsg:"Scans every tagged track and moves any whose files aren't in their primary folder on disk. Files are never deleted, only moved into place.",
     stockRootLbl:'Stockpile root:',
     scanningBtn:'Scanning…',
     movedWord:'Moved',
@@ -11712,7 +11893,7 @@ const T = {
     fixFilesDesc:"Scan every tagged track and move any whose files aren't in their primary folder. Files that should be in <code>Cali Type beat/</code> but ended up elsewhere get moved into place. Safe to re-run.",
     btnFixFiles:'Fix files',
     cleanTempName:'Clean temp files',
-    cleanTempDesc:"Removes Freq.Phull's leftover WAV files from Windows Temp (older than 1 hour). Only touches files starting with <code>freqphull_</code> — never the app's own runtime folders. Runs automatically every 6 hours; use this for a manual sweep.<br><strong>Do NOT use <code>del Temp\\*</code> manually</strong> — it will delete the portable build's ffmpeg/yt-dlp binaries and break downloads until you relaunch.",
+    cleanTempDesc:"Removes Freq.Phull's leftover WAV files from Windows Temp (older than 1 hour). Only touches files starting with <code>freqphull_</code>, never the app's own runtime folders. Runs automatically every 6 hours; use this for a manual sweep.<br><strong>Do NOT use <code>del Temp\\*</code> manually</strong>: it will delete the portable build's ffmpeg/yt-dlp binaries and break downloads until you relaunch.",
     btnCleanNow:'Clean now',
     dlToStockName:'Download into the stockpile',
     dlToStockDesc:'New tracks land in your stockpile instead of your Downloads folder, so filing them is a move within one tree rather than a haul across drives. Anything the matcher cannot place waits in an _Inbox beside your style folders.',
@@ -11720,7 +11901,7 @@ const T = {
     dlToStockOff:'Downloads go to your Downloads folder again',
     dlToStockNeedsRoot:'Choose a stockpile folder first - click to open Stockpile',
     autoSendName:'Auto-send to detected folder',
-    autoSendDesc:"When a new download matches a Stockpile folder's artist seeds, don't just tag it — automatically make that folder the track's primary and move the file into <code>StockpileRoot/FolderName/</code> right away. Tracks with no confident match stay where they land and can be sorted later with Auto-organize.",
+    autoSendDesc:"When a new download matches a Stockpile folder's artist seeds, don't just tag it, also make that folder the track's primary and move the file into <code>StockpileRoot/FolderName/</code> right away. Tracks with no confident match stay where they land and can be sorted later with Auto-organize.",
     autoSendOnNotif:'New downloads will be moved into their detected folder',
     autoSendOffNotif:'Auto-send off - downloads stay put, tags only',
     sentTo:'Sent to',
@@ -11741,21 +11922,21 @@ const T = {
     cpuOnlyName:'Force CPU-only for stem separation',
     cpuOnlyDesc:'Skip GPU acceleration even when a CUDA GPU is available. Use this on low-VRAM machines (under 4GB) or to keep the GPU free for DAW plugins / other apps. Slower but lower system load.',
     writeTagsName:'Write BPM &amp; key into audio files',
-    writeTagsDesc:"After analysis, stamp the detected BPM and musical key into the audio file's standard metadata tags (ID3 for MP3/WAV, Vorbis for FLAC/OGG, MP4 atoms for M4A). FL Studio, Mixed In Key, Rekordbox, foobar2000, and Apple Music all read these tags — so your analysis follows the file anywhere it goes. Default on. Disable if you want files to remain bit-identical to the original download.",
+    writeTagsDesc:"After analysis, stamp the detected BPM and musical key into the audio file's standard metadata tags (ID3 for MP3/WAV, Vorbis for FLAC/OGG, MP4 atoms for M4A). FL Studio, Mixed In Key, Rekordbox, foobar2000, and Apple Music all read these tags, so your analysis follows the file anywhere it goes. Default on. Disable if you want files to remain bit-identical to the original download.",
     dlClearName:'Auto-clear download queue',
     dlClearDesc:'Completed and failed downloads disappear from the Downloads list after this much time. Active downloads are never auto-cleared. Set to "Off" to keep them visible until you manually clear.',
     optOff:'Off', optHour1:'1 hour', optHours12:'12 hours', optHours24:'24 hours', optHours72:'72 hours',
     enginesName:'AI Engines',
     runSetupBtn:'Run setup',
     diagName:'Diagnose paths',
-    diagDesc:"Check which binaries the app can find — useful when ffmpeg, yt-dlp etc. aren't working",
+    diagDesc:"Check which binaries the app can find. Useful when ffmpeg, yt-dlp etc. aren't working",
     btnDiagnose:'Diagnose',
     logsName:'View logs',
     logsDesc:'Server + setup logs, useful for debugging',
     reportName:'Report a problem',
     reportDesc:'Something not working? Describe it and it gets sent to the developer.',
     reportBtn:'Report',
-    uiReadyLoading:'Ready — loading app…',
+    uiReadyLoading:'Ready, loading app…',
     spSeedsPh:'e.g. Mozzy, Luh Tyj, Sleepy Hallow',
     spDescPh:'e.g. West coast trap, melodic minor hooks, hard 808s',
     spNamePh:'e.g. Cali Trap',
@@ -11802,7 +11983,7 @@ const T = {
     tDiagFailed:'Diagnose failed',
     tBackendUnreachable:'Could not reach backend',
     tPreviewFailed:'Preview failed',
-    tPreviewFailedOpen:'Preview failed — open folder to play in your audio app',
+    tPreviewFailedOpen:'Preview failed. Open the folder to play it in your audio app',
     tMasteredWith:'Mastered with',
     tPickRefFirst:'Pick a reference track first',
     tNoMasterSource:'No source track to master',
@@ -11812,8 +11993,8 @@ const T = {
     tLoadTrackFirst:'Load a track first',
     tFileNotOnDisk:'Could not load: file not found on disk',
     tActionFailed:'Action failed',
-    tBackfillDone:'Fingerprint indexing complete — {n} tracks indexed',
-    tBackfillStarted:'Fingerprint indexing started — {n} tracks queued',
+    tBackfillDone:'Fingerprint indexing complete: {n} tracks indexed',
+    tBackfillStarted:'Fingerprint indexing started: {n} tracks queued',
     tCouldNotSave:'Could not save',
     tVerifyFailed:'Verify failed',
     tCreateFolderFirst:'Create a Stockpile folder first',
@@ -11821,7 +12002,7 @@ const T = {
     tAllAlreadyIn:'All selected tracks were already in',
     tCantRemoveDl:'Cannot remove an item that\'s currently downloading',
     tCouldNotLoad:'Could not load',
-    tAlreadyDlQueue:'Already downloaded — see queue list',
+    tAlreadyDlQueue:'Already downloaded. See the queue list',
     navConvert:'Convert',
     navSlowverb:'Slow + Reverb',
     uiSkipMain:'Skip to main content',
@@ -11849,30 +12030,30 @@ const T = {
     uiSeconds:'Seconds',
     uiChordProg:'Chord Progressions',
     uiAnalyzeFirst:'Analyze a track first',
-    uiCompatKeys:'Compatible Keys — Camelot',
+    uiCompatKeys:'Compatible Keys (Camelot)',
     uiClosestScale:'Closest Scale Match',
     uiPitchPreview:'Pitch Preview',
     uiTrackNotes:'Track Notes',
     uiNotesPh:'Write lyrics ideas, structure, vocal notes…',
     uiClearSource:'Clear source file',
     uiSplitLead:'Split lead vocal from BV / samples',
-    uiBestEffort:'— best effort',
-    uiSplitLeadDesc:'Adds an extra pass that separates the vocals stem into "lead_vocal" (main performance) and "back_vocal" (harmonies + ad-libs + samples). Adds ~30-60s on CPU. Quality varies by track — perfect on clean pop/R&B, less reliable on dense rap.',
-    uiEnsemble:'Ensemble — better piano / guitar / other',
-    uiQualityBonus:'— quality-bonus',
-    uiEnsembleDesc:'Runs a second Stage 2 model and averages outputs on harmonic stems. Lifts SDR by 0.3-0.8 dB and reduces model-specific artifacts (kick bleed, attack smearing). Adds ~30% to Stage 2 runtime. Requires quality \'high\' or \'ultra\' — ignored on \'fast\'.',
-    uiVocalEnsemble:'Vocal ensemble — cleaner vocals',
-    uiVocalBonus:'— vocal-quality bonus',
+    uiBestEffort:'(best effort)',
+    uiSplitLeadDesc:'Adds an extra pass that separates the vocals stem into "lead_vocal" (main performance) and "back_vocal" (harmonies + ad-libs + samples). Adds ~30-60s on CPU. Quality varies by track: great on clean pop/R&B, less reliable on dense rap.',
+    uiEnsemble:'Ensemble (better piano, guitar, other)',
+    uiQualityBonus:'(quality bonus)',
+    uiEnsembleDesc:'Runs a second Stage 2 model and averages outputs on harmonic stems. Lifts SDR by 0.3-0.8 dB and reduces model-specific artifacts (kick bleed, attack smearing). Adds ~30% to Stage 2 runtime. Requires quality \'high\' or \'ultra\'. Ignored on \'fast\'.',
+    uiVocalEnsemble:'Vocal ensemble (cleaner vocals)',
+    uiVocalBonus:'(vocal quality bonus)',
     uiVocalEnsembleDesc:'Runs an additional vocal isolation model (different architecture) and averages outputs with the primary. Cancels each model\'s specific weaknesses (BS-Roformer sibilance leak, MDX-Net breath softness). Lifts vocal SDR by 0.3-0.6 dB. Cost: roughly doubles Stage 1 runtime.',
     uiDereverb:'De-reverb vocal',
-    uiDryVocal:'— dry vocal for sampling',
+    uiDryVocal:'(dry vocal for sampling)',
     uiDereverbDesc:'Removes reverb tail and slap echo from the isolated vocal stem. Replaces the wet vocal with a dry version. Targets "lead_vocal" when the split toggle is on, otherwise the merged "vocals" stem. Adds ~20-40s on CPU.',
     uiQualityAdvanced:'Quality Advanced',
     uiBalanced:'Balanced',
     uiFullness:'Fullness restoration',
-    uiFullSubtle:'Subtle — barely-there enhancement',
-    uiFullBalanced:'Balanced — default sweet spot',
-    uiFullAggressive:'Aggressive — for very thin stems',
+    uiFullSubtle:'Subtle (barely-there enhancement)',
+    uiFullBalanced:'Balanced (default)',
+    uiFullAggressive:'Aggressive (for very thin stems)',
     uiPerPass:'Per-pass controls (override preset)',
     uiSustain:'Sustain rebuild',
     uiSustainDesc:'Rebuilds truncated note tails (piano, guitar, other). 0 = off, 1× = balanced, 2× = aggressive.',
@@ -11887,11 +12068,11 @@ const T = {
     uiOpenDaw:'Open Mini-DAW',
     uiCloseResults:'Close results',
     uiMaster:'Master',
-    uiRuleBased:'— rule-based, no AI',
-    uiMasterLoud:'Loudness Normalize — hit −14 LUFS',
-    uiMasterBright:'Bright — adds air (+2 dB > 6 kHz)',
-    uiMasterWarm:'Warm — adds body (+2 dB < 250 Hz)',
-    uiMasterRef:'Reference Match — match a track you like',
+    uiRuleBased:'(rule-based, no AI)',
+    uiMasterLoud:'Loudness Normalize (−14 LUFS)',
+    uiMasterBright:'Bright: adds air (+2 dB > 6 kHz)',
+    uiMasterWarm:'Warm: adds body (+2 dB < 250 Hz)',
+    uiMasterRef:'Reference Match: match a track you like',
     uiApply:'Apply',
     uiDropRef:'Drop a reference track or click to pick',
     uiRemoveRef:'Remove reference',
@@ -11899,10 +12080,10 @@ const T = {
     uiStarting:'Starting…',
     uiTransDrop:'Drop a vocal or audio file',
     uiTransDropSub:'Works best on vocals-only tracks',
-    uiModelTiny:'Tiny — fastest',
-    uiModelBase:'Base — recommended',
+    uiModelTiny:'Tiny (fastest)',
+    uiModelBase:'Base (recommended)',
     uiModelSmall:'Small',
-    uiModelMedium:'Medium — best',
+    uiModelMedium:'Medium (best)',
     uiAutoDetect:'Auto-detect',
     uiLangBi:'Bilingual (FR + EN)',
     uiLangPatois:'Jamaican Patois (+ EN)',
@@ -11920,7 +12101,7 @@ const T = {
     uiTransIdle:'Drop an audio file above to begin',
     uiTranscript:'Transcript',
     uiTranscriptPh:'Transcript appears here…',
-    uiRunsLocally:'Runs locally — no audio or text leaves your machine.',
+    uiRunsLocally:'Runs locally. No audio or text leaves your machine.',
     svSub:'Slow it down, speed it up, drown it in reverb - hear every change as you make it',
     uiTrack:'Track',
     uiNothingLoaded:'Nothing loaded',
@@ -11957,7 +12138,7 @@ const T = {
     uiPickBeatTitle:'Pick a specific beat',
     uiAutotuneSettings:'Autotune settings',
     uiToolsSub:'Metronome, tap BPM, and scale reference',
-    convSub:'Convert audio files to MP3, WAV, FLAC, AIFF, M4A, OGG and more — in batches',
+    convSub:'Convert audio files to MP3, WAV, FLAC, AIFF, M4A, OGG and more, in batches',
     convDropTitle:'Drop audio or video files here',
     convDropSub:'or click to choose files · MP3, WAV, FLAC, M4A, AAC, OGG, OPUS, AIFF, WMA · MP4, MOV, MKV, WEBM (the audio is extracted)',
     convOutput:'Output',
@@ -11998,10 +12179,10 @@ const T = {
     uiSetupTime:'Time',
     uiSetupTimeVal:'5–15 minutes depending on connection',
     uiSetupWhat:'What\'s installed',
-    uiSetupSkipLater:'Skip — I\'ll set up later',
+    uiSetupSkipLater:'Skip, I\'ll set up later',
     uiSetupRerun:'You can re-run setup anytime from Settings → Engines.',
     uiSetupOverall:'Overall',
-    uiSetupProgressNote:'Downloading engines and AI models. Setup keeps running even if you close this dialog — you can reopen and rejoin from Settings.',
+    uiSetupProgressNote:'Downloading engines and AI models. Setup keeps running even if you close this dialog. You can reopen and rejoin from Settings.',
     uiSetupShowLog:'Show diagnostic log (for support)',
     uiSetupReady:'Stem separator and transcription are ready to use.',
     uiShuffle:'Shuffle',
@@ -12019,6 +12200,11 @@ const T = {
     uiUpdateAvail:'Update available',
     uiInstall:'Install',
     uiLater:'Later',
+    repairNeedReviewN:'{n} need review', repairNeedReviewPick:'{n} tracks need review. Click to pick', convNoAudio:'This file has no audio track.', dlFetching:'Fetching info…', dlSavedOpenAnalyze:'Saved. Open the Analyze tab to load it', dlConverting:'Converting audio…',
+    dlDecodeFailed:'Could not decode audio', spMovingTo:'Moving to {f}', setupOutOfDate:'Setup is out of date. Re-run setup to fix it',
+    repairReconnectedN:'{n} track(s) reconnected', repairLinkedReview:'{n} linked, {m} need review',
+    updVersion:'Version {v}', updVersionInstall:'Version {v}, install when ready', updVersionRestart:'Version {v}, restart to install',
+    updDownloading:'Downloading update…', updInstalling:'Installing…', updHide:'Hide', updReady:'Update ready', updRestart:'Restart',
     convPicChoose:'Choose a picture',
     convPicChange:'click the picture to change it',
     convPicNeeded:'Choose a picture for the video first.',
@@ -12091,10 +12277,10 @@ const T = {
     aoScanningSub:'Scanning untagged tracks for folder matches…',
     aoLooking:'Looking for matches…',
     aoNoFolders:'No folders to suggest from. Create at least one folder (with artist seeds or some tagged tracks) first.',
-    aoNoUntagged:'No untagged tracks. Nice and clean!',
+    aoNoUntagged:'No untagged tracks.',
     aoNoneMatched:'{n} untagged tracks found, but none matched any folder above the confidence threshold. Try adding artist seeds to your folders, or tag a few manually so the mood model has more to learn from.',
-    aoFound:"Found <strong>{x}</strong> matches out of <strong>{y}</strong> untagged tracks. Uncheck any you don't want. Each track gets the picked folder as its primary tag — files get moved into place automatically.",
-    aoSelectAll:'Select all', aoClearSel:'○ Clear', aoConf70:'≥ 70% only',
+    aoFound:"Found <strong>{x}</strong> matches out of <strong>{y}</strong> untagged tracks. Uncheck any you don't want. Each track gets the picked folder as its primary tag, and files get moved into place automatically.",
+    aoSelectAll:'Select all', aoClearSel:'Clear', aoConf70:'≥ 70% only',
     aoApply:'Apply selected',
     aoNothing:'Nothing selected',
     aoApplying:'Applying',
@@ -12155,7 +12341,7 @@ const T = {
     spDestHint:'Tagged tracks move into <code>{root}/{folder name}/</code> when committed.',
     spStyleFolders:'Style Folders', spNewFolderBtn:'+ New folder',
     spNoFolders:'No folders yet.',
-    spNoFoldersHint:"Create your first style folder — Cali Trap, Detroit, Atlanta Trap, Drill, whatever scenes you work in.",
+    spNoFoldersHint:"Create your first style folder: Cali Trap, Detroit, Atlanta Trap, Drill, whatever scenes you work in.",
     spAllTagged:'All tracks tagged.',
     spLoadingSugs:'Loading suggestions…',
     spTrack:'track', spTracks:'tracks',
@@ -12312,7 +12498,7 @@ const T = {
     removeConfirm:'Remove from history?',
     // Setup modal
     setupWelcome:'Welcome to Freq.Phull',
-    setupSub:'Set up the AI engines to unlock stem separation and lyric transcription',
+    setupSub:'Set up the AI engines to use stem separation and lyric transcription',
     setupBegin:'Begin Setup', setupSkip:'Continue without engines',
     setupHide:'Hide window (setup keeps running)', setupCancel:'Cancel setup',
     setupRetry:'Retry', setupAllSet:'All set',
@@ -12362,6 +12548,8 @@ const T = {
     rbNoMic:'This device has no microphone support',
     rbMicDenied:'Microphone access was denied',
     rbMicFallback:'Couldn\'t reach your selected microphone - using {d} instead',
+    rbMicSilent:'Your microphone is sending pure silence. Check the selected input, that Windows lets desktop apps use the microphone (Settings > Privacy > Microphone), and that no other program (a DAW in ASIO/exclusive mode) is holding it.',
+    rbMicLostTake:'The microphone disconnected - recording stopped. The take up to that point is kept.',
     rbMicErrPermission:'Microphone access is blocked - check your OS privacy/microphone settings for this app, then try again',
     rbMicErrNotFound:'No microphone was found - check it\'s plugged in and try again',
     rbMicErrInUse:'The microphone is already in use by another app - close it and try again',
@@ -12380,7 +12568,7 @@ const T = {
     rbRecordHintAt:"Recording with autotune over the beat - hit stop when you're done",
     rbNotes:'Notes',
     rbMixing:'Mixing your take onto the beat…',
-    rbMixSaved:'Saved {f} — click to play',
+    rbMixSaved:'Saved {f}. Click to play',
     rbMixFailed:'Could not mix: {e}',
     rbEmptyTitle:'Nothing downloaded yet',
     rbEmptySub:'Download a beat first, then come back here to shuffle through your library.',
@@ -12388,7 +12576,7 @@ const T = {
     setupStockBody:'Pick a folder and every download will be filed there automatically as your main working library. You can change this anytime from Settings.',
     setupStockSkip:'Skip for now',
     setupStockChoose:'Choose folder',
-    setupStockDone:'Stockpile folder set — downloads will go there automatically',
+    setupStockDone:'Stockpile folder set. Downloads will go there automatically',
     // Autotune (Random Beats - Record topline)
     rbAutotuneUnavailable:'Autotune is unavailable right now - recording plain instead',
     rbAutotuneChangeNextTake:'Applies starting with your next recording',
@@ -12469,7 +12657,7 @@ const T = {
   },
   fr: {
     // ── disjoncteur moteur Python ──
-    enginesMissing:"Moteur Python introuvable. Cliquez pour le configurer — l'analyse automatique BPM/clé est en pause.",
+    enginesMissing:"Moteur Python introuvable. Cliquez pour le configurer. L'analyse automatique BPM/clé est en pause.",
     enginesDepsMissing:"Dépendances du moteur manquantes. Cliquez pour relancer la configuration - l'analyse est en pause.",
     enginesDiagTitle:'Moteurs indisponibles',
     enginesDiagTitleDeps:'Dépendances du moteur manquantes',
@@ -12569,6 +12757,11 @@ const T = {
     ctxSendConvert:'Envoyer vers Convertir',
     ctxBuyBeat:'Acheter cette prod',
     ctxAboutProducer:'À propos du beatmaker',
+    statedKey:'Tonalité du beatmaker : {k}', statedKeySame:"identique à l'analyse", statedKeyDetected:"l'analyse indique {k}",
+    statedKeyLooking:'Recherche de la tonalité du beatmaker…',
+    ctxOpenYoutube:'Ouvrir la page YouTube',
+    anBeatBtn:'Options du beat',
+    anBeatBtnTip:'Acheter la prod, les liens du beatmaker, YouTube, envoyer vers Stems, Transcrire ou Convertir - ou clic droit n\'importe où ici',
     buyLooking:'Recherche du lien d\'achat…',
     buyNone:'Pas de lien d\'achat dans la description de la vidéo',
     buyLookupFailed:'Impossible de lire la description de la vidéo',
@@ -12662,6 +12855,8 @@ const T = {
     extBundledLbl:'Dans cette app', extInstalledLbl:'Votre copie',
     extAutoUpdated:'Extension mise à jour',
     extRestartChrome:'Redémarrez Chrome pour appliquer.',
+    extApproveAsk:'Une extension de navigateur (id {id}…) demande à se connecter. Si vous venez de charger l’extension Freq.Phull, cliquez ici pour l’autoriser. Sinon, ignorez ce message.',
+    extApproved:'Extension autorisée. Rouvrez son panneau.',
     extChecking:'Vérification…',
     extNotInstalled:'Aucune copie installée - utilisez d\'abord Obtenir l\'extension',
     extUpToDate:'L\'extension est à jour',
@@ -12711,7 +12906,7 @@ const T = {
 
     // ── Désactivation auto-étiquetage (0.2.2) ──
     autoTagName:'Étiquetage auto des téléchargements',
-    autoTagDesc:"Après chaque téléchargement, analyse le titre par rapport aux artistes de référence de vos dossiers Stockpile et étiquette automatiquement les correspondances. Désactivez pour garder les nouveaux téléchargements totalement non étiquetés — vous gérerez l'organisation manuellement ou par lots avec Auto-organiser. (Désactiver ceci rend également l'Envoi auto sans effet, puisqu'il n'y a plus d'étiquette à promouvoir.)",
+    autoTagDesc:"Après chaque téléchargement, analyse le titre par rapport aux artistes de référence de vos dossiers Stockpile et étiquette automatiquement les correspondances. Désactivez pour garder les nouveaux téléchargements totalement non étiquetés. Vous gérerez l'organisation manuellement ou par lots avec Auto-organiser. (Désactiver ceci rend également l'Envoi auto sans effet, puisqu'il n'y a plus d'étiquette à promouvoir.)",
     autoTagOnNotif:'Étiquetage auto activé - les téléchargements seront associés aux dossiers par artiste',
     autoTagOffNotif:'Étiquetage auto désactivé - les téléchargements restent non étiquetés, organisez à la main',
 
@@ -12727,7 +12922,7 @@ const T = {
 
     // ── Fonctionnalités 0.1.1 ──
     watchName:'Surveiller le dossier stockpile',
-    watchDesc:"Surveille la racine du stockpile pour tout nouveau fichier audio déposé depuis n'importe où (Explorateur, autres applications, disques réseau). Les nouveaux fichiers sont importés dans la bibliothèque, indexés et associés automatiquement — combiné avec l'Envoi auto, ils sont classés dans le bon dossier sans que vous touchiez à rien.",
+    watchDesc:"Surveille la racine du stockpile pour tout nouveau fichier audio déposé depuis n'importe où (Explorateur, autres applications, disques réseau). Les nouveaux fichiers sont importés dans la bibliothèque, indexés et associés automatiquement. Combinés avec l'Envoi auto, ils sont classés dans le bon dossier sans que vous touchiez à rien.",
     watchOnNotif:'Dossier stockpile surveillé - le nouvel audio est importé automatiquement',
     watchOffNotif:'Surveillance du dossier désactivée',
     ytdlpAvail:'mise à jour disponible - cliquez pour installer',
@@ -12746,7 +12941,7 @@ const T = {
     simTitle:'Pistes similaires',
     simLooking:'Comparaison des empreintes, de l\'ambiance, du BPM et de la tonalité…',
     simNone:'Aucune piste similaire trouvée. Plus de pistes doivent être indexées ou analysées - lancez l\'indexation dans Trouver les doublons, ou analysez davantage votre bibliothèque.',
-    simOpen:'Ouvrir',
+    simOpen:'Ouvrir', simPlay:'Lire',
     simReason_sound:'son', simReason_mood:'ambiance', simReason_bpm:'BPM', simReason_key:'tonalité',
 
     // ── i18n balayage lot 2 (0.1.0) ──
@@ -12795,7 +12990,7 @@ const T = {
     fixFilesDesc:"Analyse chaque piste étiquetée et déplace celles dont le fichier n'est pas dans son dossier principal. Les fichiers qui devraient être dans <code>Cali Type beat/</code> mais qui ont atterri ailleurs sont remis à leur place. Réutilisable sans risque.",
     btnFixFiles:'Corriger',
     cleanTempName:'Nettoyer les fichiers temporaires',
-    cleanTempDesc:"Supprime les fichiers WAV résiduels de Freq.Phull dans le dossier Temp de Windows (plus d'une heure). Ne touche que les fichiers commençant par <code>freqphull_</code> — jamais les dossiers d'exécution de l'application. S'exécute automatiquement toutes les 6 heures ; utilisez ceci pour un nettoyage manuel.<br><strong>N'utilisez PAS <code>del Temp\\*</code> manuellement</strong> — cela supprimerait les binaires ffmpeg/yt-dlp de la version portable et casserait les téléchargements jusqu'au redémarrage.",
+    cleanTempDesc:"Supprime les fichiers WAV résiduels de Freq.Phull dans le dossier Temp de Windows (plus d'une heure). Ne touche que les fichiers commençant par <code>freqphull_</code>, jamais les dossiers d'exécution de l'application. S'exécute automatiquement toutes les 6 heures ; utilisez ceci pour un nettoyage manuel.<br><strong>N'utilisez PAS <code>del Temp\\*</code> manuellement</strong> : cela supprimerait les binaires ffmpeg/yt-dlp de la version portable et casserait les téléchargements jusqu'au redémarrage.",
     btnCleanNow:'Nettoyer',
     dlToStockName:'Télécharger dans le stockpile',
     dlToStockDesc:'Les nouvelles pistes arrivent dans votre stockpile plutôt que dans Téléchargements, donc les classer devient un déplacement dans une seule arborescence. Ce que le classement automatique ne peut pas placer attend dans un dossier _Inbox à côté de vos dossiers de style.',
@@ -12803,7 +12998,7 @@ const T = {
     dlToStockOff:'Les téléchargements retournent dans Téléchargements',
     dlToStockNeedsRoot:'Choisissez d\'abord un dossier stockpile - cliquez pour ouvrir Stockpile',
     autoSendName:'Envoi auto vers le dossier détecté',
-    autoSendDesc:"Quand un nouveau téléchargement correspond aux artistes d'un dossier Stockpile, ne pas seulement l'étiqueter — faire de ce dossier le principal et déplacer le fichier dans <code>RacineStockpile/NomDossier/</code> immédiatement. Les pistes sans correspondance fiable restent en place et pourront être triées plus tard avec Auto-organiser.",
+    autoSendDesc:"Quand un nouveau téléchargement correspond aux artistes d'un dossier Stockpile, ne pas seulement l'étiqueter, mais aussi faire de ce dossier le principal et déplacer le fichier dans <code>RacineStockpile/NomDossier/</code> immédiatement. Les pistes sans correspondance fiable restent en place et pourront être triées plus tard avec Auto-organiser.",
     autoSendOnNotif:'Les nouveaux téléchargements seront déplacés vers leur dossier détecté',
     autoSendOffNotif:'Envoi auto désactivé - les fichiers restent en place, étiquettes seulement',
     sentTo:'Envoyé vers',
@@ -12824,7 +13019,7 @@ const T = {
     cpuOnlyName:'Forcer le CPU pour la séparation de stems',
     cpuOnlyDesc:'Ignore l\'accélération GPU même quand un GPU CUDA est disponible. Utile sur les machines avec peu de VRAM (moins de 4 Go) ou pour garder le GPU libre pour les plugins DAW / autres applications. Plus lent mais charge système réduite.',
     writeTagsName:'Écrire le BPM et la tonalité dans les fichiers audio',
-    writeTagsDesc:"Après l'analyse, inscrit le BPM et la tonalité détectés dans les métadonnées standard du fichier (ID3 pour MP3/WAV, Vorbis pour FLAC/OGG, atomes MP4 pour M4A). FL Studio, Mixed In Key, Rekordbox, foobar2000 et Apple Music lisent tous ces tags — votre analyse suit le fichier partout. Activé par défaut. Désactivez si vous voulez des fichiers identiques au téléchargement d'origine.",
+    writeTagsDesc:"Après l'analyse, inscrit le BPM et la tonalité détectés dans les métadonnées standard du fichier (ID3 pour MP3/WAV, Vorbis pour FLAC/OGG, atomes MP4 pour M4A). FL Studio, Mixed In Key, Rekordbox, foobar2000 et Apple Music lisent tous ces tags, donc votre analyse suit le fichier partout. Activé par défaut. Désactivez si vous voulez des fichiers identiques au téléchargement d'origine.",
     dlClearName:'Effacement auto de la file de téléchargement',
     dlClearDesc:'Les téléchargements terminés ou échoués disparaissent de la liste après ce délai. Les téléchargements actifs ne sont jamais effacés automatiquement. Choisissez « Désactivé » pour les garder visibles jusqu\'à un effacement manuel.',
     optOff:'Désactivé', optHour1:'1 heure', optHours12:'12 heures', optHours24:'24 heures', optHours72:'72 heures',
@@ -12838,7 +13033,7 @@ const T = {
     reportName:'Signaler un problème',
     reportDesc:'Quelque chose ne marche pas ? Décrivez-le, et c\'est envoyé au développeur.',
     reportBtn:'Signaler',
-    uiReadyLoading:'Prêt — chargement de l\'application…',
+    uiReadyLoading:'Prêt, chargement de l\'application…',
     spSeedsPh:'ex. Mozzy, Luh Tyj, Sleepy Hallow',
     spDescPh:'ex. Trap West Coast, mélodies en mineur, 808 lourdes',
     spNamePh:'ex. Cali Trap',
@@ -12885,7 +13080,7 @@ const T = {
     tDiagFailed:'Échec du diagnostic',
     tBackendUnreachable:'Moteur injoignable',
     tPreviewFailed:'Échec de l\'aperçu',
-    tPreviewFailedOpen:'L\'aperçu a échoué — ouvrez le dossier pour l\'écouter dans votre lecteur',
+    tPreviewFailedOpen:'L\'aperçu a échoué. Ouvrez le dossier pour l\'écouter dans votre lecteur',
     tMasteredWith:'Masterisé avec',
     tPickRefFirst:'Choisissez d\'abord un morceau de référence',
     tNoMasterSource:'Aucune piste à masteriser',
@@ -12895,8 +13090,8 @@ const T = {
     tLoadTrackFirst:'Chargez d\'abord une piste',
     tFileNotOnDisk:'Chargement impossible : fichier introuvable sur le disque',
     tActionFailed:'L\'action a échoué',
-    tBackfillDone:'Indexation terminée — {n} pistes indexées',
-    tBackfillStarted:'Indexation des empreintes lancée — {n} pistes en file',
+    tBackfillDone:'Indexation terminée : {n} pistes indexées',
+    tBackfillStarted:'Indexation des empreintes lancée : {n} pistes en file',
     tCouldNotSave:'Enregistrement impossible',
     tVerifyFailed:'Échec de la vérification',
     tCreateFolderFirst:'Créez d\'abord un dossier Stockpile',
@@ -12904,7 +13099,7 @@ const T = {
     tAllAlreadyIn:'Toutes les pistes sélectionnées étaient déjà dans',
     tCantRemoveDl:'Impossible de retirer un élément en cours de téléchargement',
     tCouldNotLoad:'Chargement impossible',
-    tAlreadyDlQueue:'Déjà téléchargé — voir la file',
+    tAlreadyDlQueue:'Déjà téléchargé. Voir la file',
     navConvert:'Convertir',
     navSlowverb:'Slowed + Reverb',
     uiSkipMain:'Aller au contenu principal',
@@ -12932,30 +13127,30 @@ const T = {
     uiSeconds:'Secondes',
     uiChordProg:'Progressions d\'accords',
     uiAnalyzeFirst:'Analysez d\'abord une piste',
-    uiCompatKeys:'Tonalités compatibles — Camelot',
+    uiCompatKeys:'Tonalités compatibles (Camelot)',
     uiClosestScale:'Gamme la plus proche',
     uiPitchPreview:'Aperçu de la transposition',
     uiTrackNotes:'Notes de la piste',
     uiNotesPh:'Idées de paroles, structure, notes de voix…',
     uiClearSource:'Retirer le fichier source',
     uiSplitLead:'Séparer la voix lead des chœurs / samples',
-    uiBestEffort:'— au mieux',
+    uiBestEffort:'(au mieux)',
     uiSplitLeadDesc:'Ajoute une passe qui sépare le stem de voix en « lead_vocal » (voix principale) et « back_vocal » (chœurs + ad-libs + samples). Ajoute ~30-60 s sur CPU. La qualité dépend du morceau : parfaite sur de la pop/R&B propre, moins fiable sur du rap dense.',
-    uiEnsemble:'Ensemble — meilleurs piano / guitare / autres',
-    uiQualityBonus:'— bonus qualité',
+    uiEnsemble:'Ensemble (meilleurs piano, guitare, autres)',
+    uiQualityBonus:'(bonus qualité)',
     uiEnsembleDesc:'Lance un second modèle d\'étape 2 et fait la moyenne sur les stems harmoniques. Gagne 0,3-0,8 dB de SDR et réduit les artefacts propres à un modèle (fuite du kick, attaques étalées). Ajoute ~30 % à la durée de l\'étape 2. Nécessite la qualité « Haute » ou « Ultra » - ignoré en « Rapide ».',
-    uiVocalEnsemble:'Ensemble voix — voix plus propres',
-    uiVocalBonus:'— bonus qualité voix',
+    uiVocalEnsemble:'Ensemble voix (voix plus propres)',
+    uiVocalBonus:'(bonus qualité voix)',
     uiVocalEnsembleDesc:'Lance un modèle d\'isolation vocale supplémentaire (architecture différente) et fait la moyenne avec le principal. Compense les faiblesses de chacun (sifflantes de BS-Roformer, souffles adoucis de MDX-Net). Gagne 0,3-0,6 dB de SDR sur la voix. Coût : environ deux fois la durée de l\'étape 1.',
     uiDereverb:'Retirer la réverb de la voix',
-    uiDryVocal:'— voix sèche pour sampler',
+    uiDryVocal:'(voix sèche pour sampler)',
     uiDereverbDesc:'Retire la queue de réverb et l\'écho court du stem de voix isolé, et remplace la voix réverbérée par une version sèche. S\'applique à « lead_vocal » si la séparation lead est activée, sinon au stem « vocals ». Ajoute ~20-40 s sur CPU.',
     uiQualityAdvanced:'Qualité avancée',
     uiBalanced:'Équilibré',
     uiFullness:'Restauration du corps',
-    uiFullSubtle:'Subtil — amélioration à peine perceptible',
-    uiFullBalanced:'Équilibré — le bon réglage par défaut',
-    uiFullAggressive:'Agressif — pour les stems très maigres',
+    uiFullSubtle:'Subtil (amélioration à peine perceptible)',
+    uiFullBalanced:'Équilibré (par défaut)',
+    uiFullAggressive:'Agressif (pour les stems très maigres)',
     uiPerPass:'Réglages par passe (remplacent le préréglage)',
     uiSustain:'Reconstruction du sustain',
     uiSustainDesc:'Reconstruit les fins de notes coupées (piano, guitare, autres). 0 = désactivé, 1× = équilibré, 2× = agressif.',
@@ -12970,11 +13165,11 @@ const T = {
     uiOpenDaw:'Ouvrir le mini-DAW',
     uiCloseResults:'Fermer les résultats',
     uiMaster:'Mastering',
-    uiRuleBased:'— par règles, sans IA',
-    uiMasterLoud:'Normaliser le volume — viser −14 LUFS',
-    uiMasterBright:'Brillant — ajoute de l\'air (+2 dB > 6 kHz)',
-    uiMasterWarm:'Chaud — ajoute du corps (+2 dB < 250 Hz)',
-    uiMasterRef:'Référence — imiter un morceau que vous aimez',
+    uiRuleBased:'(par règles, sans IA)',
+    uiMasterLoud:'Normaliser le volume (−14 LUFS)',
+    uiMasterBright:'Brillant : ajoute de l\'air (+2 dB > 6 kHz)',
+    uiMasterWarm:'Chaud : ajoute du corps (+2 dB < 250 Hz)',
+    uiMasterRef:'Référence : imiter un morceau que vous aimez',
     uiApply:'Appliquer',
     uiDropRef:'Déposez un morceau de référence ou cliquez pour choisir',
     uiRemoveRef:'Retirer la référence',
@@ -12982,10 +13177,10 @@ const T = {
     uiStarting:'Démarrage…',
     uiTransDrop:'Déposez une voix ou un fichier audio',
     uiTransDropSub:'Marche le mieux sur des pistes voix seules',
-    uiModelTiny:'Tiny — le plus rapide',
-    uiModelBase:'Base — recommandé',
+    uiModelTiny:'Tiny (le plus rapide)',
+    uiModelBase:'Base (recommandé)',
     uiModelSmall:'Small',
-    uiModelMedium:'Medium — le meilleur',
+    uiModelMedium:'Medium (le meilleur)',
     uiAutoDetect:'Détection auto',
     uiLangBi:'Bilingue (FR + EN)',
     uiLangPatois:'Patois jamaïcain (+ EN)',
@@ -13003,7 +13198,7 @@ const T = {
     uiTransIdle:'Déposez un fichier audio ci-dessus pour commencer',
     uiTranscript:'Transcription',
     uiTranscriptPh:'La transcription apparaît ici…',
-    uiRunsLocally:'Tout se passe sur votre PC — aucun audio ni texte n\'en sort.',
+    uiRunsLocally:'Tout se passe sur votre PC. Aucun audio ni texte n\'en sort.',
     svSub:'Ralentissez, accélérez, noyez dans la réverb - chaque changement s\'entend en direct',
     uiTrack:'Piste',
     uiNothingLoaded:'Rien de chargé',
@@ -13040,7 +13235,7 @@ const T = {
     uiPickBeatTitle:'Choisir un beat précis',
     uiAutotuneSettings:'Réglages de l\'autotune',
     uiToolsSub:'Métronome, tap tempo et référence des gammes',
-    convSub:'Convertissez vos fichiers audio en MP3, WAV, FLAC, AIFF, M4A, OGG et plus — par lots, ou en vidéo MP4 avec une image',
+    convSub:'Convertissez vos fichiers audio en MP3, WAV, FLAC, AIFF, M4A, OGG et plus, par lots, ou en vidéo MP4 avec une image',
     convDropTitle:'Déposez des fichiers audio ou vidéo ici',
     convDropSub:'ou cliquez pour choisir · MP3, WAV, FLAC, M4A, AAC, OGG, OPUS, AIFF, WMA · MP4, MOV, MKV, WEBM (le son est extrait)',
     convOutput:'Sortie',
@@ -13081,10 +13276,10 @@ const T = {
     uiSetupTime:'Durée',
     uiSetupTimeVal:'5 à 15 minutes selon la connexion',
     uiSetupWhat:'Ce qui est installé',
-    uiSetupSkipLater:'Passer — je le ferai plus tard',
+    uiSetupSkipLater:'Passer, je le ferai plus tard',
     uiSetupRerun:'Vous pouvez relancer l\'installation à tout moment depuis Paramètres → Moteurs IA.',
     uiSetupOverall:'Global',
-    uiSetupProgressNote:'Téléchargement des moteurs et des modèles IA. L\'installation continue même si vous fermez cette fenêtre — vous pouvez la rouvrir depuis les Paramètres.',
+    uiSetupProgressNote:'Téléchargement des moteurs et des modèles IA. L\'installation continue même si vous fermez cette fenêtre. Vous pouvez la rouvrir depuis les Paramètres.',
     uiSetupShowLog:'Afficher le journal de diagnostic (pour le support)',
     uiSetupReady:'Le séparateur de stems et la transcription sont prêts.',
     uiShuffle:'Lecture aléatoire',
@@ -13102,6 +13297,11 @@ const T = {
     uiUpdateAvail:'Mise à jour disponible',
     uiInstall:'Installer',
     uiLater:'Plus tard',
+    repairNeedReviewN:'{n} à vérifier', repairNeedReviewPick:'{n} pistes à vérifier. Cliquez pour choisir', convNoAudio:"Ce fichier n'a pas de piste audio.", dlFetching:'Récupération des infos…', dlSavedOpenAnalyze:"Enregistré. Ouvrez l'onglet Analyse pour le charger", dlConverting:'Conversion audio…',
+    dlDecodeFailed:"Impossible de décoder l'audio", spMovingTo:'Déplacement vers {f}', setupOutOfDate:'La configuration est obsolète. Relancez-la pour corriger',
+    repairReconnectedN:'{n} piste(s) reconnectée(s)', repairLinkedReview:'{n} reliée(s), {m} à vérifier',
+    updVersion:'Version {v}', updVersionInstall:'Version {v}, à installer quand vous voulez', updVersionRestart:'Version {v}, redémarrez pour installer',
+    updDownloading:'Téléchargement de la mise à jour…', updInstalling:'Installation…', updHide:'Masquer', updReady:'Mise à jour prête', updRestart:'Redémarrer',
     convPicChoose:'Choisir une image',
     convPicChange:'cliquez sur l\'image pour la changer',
     convPicNeeded:'Choisissez d\'abord une image pour la vidéo.',
@@ -13174,10 +13374,10 @@ const T = {
     aoScanningSub:'Analyse des pistes non étiquetées pour trouver des correspondances…',
     aoLooking:'Recherche de correspondances…',
     aoNoFolders:'Aucun dossier disponible pour les suggestions. Créez d\'abord au moins un dossier (avec des artistes de référence ou quelques pistes étiquetées).',
-    aoNoUntagged:'Aucune piste non étiquetée. Tout est propre !',
+    aoNoUntagged:'Aucune piste non étiquetée.',
     aoNoneMatched:'{n} pistes non étiquetées trouvées, mais aucune ne correspond à un dossier au-dessus du seuil de confiance. Essayez d\'ajouter des artistes de référence à vos dossiers, ou étiquetez-en quelques-unes manuellement pour entraîner le modèle.',
-    aoFound:"<strong>{x}</strong> correspondances trouvées sur <strong>{y}</strong> pistes non étiquetées. Décochez celles que vous ne voulez pas. Chaque piste reçoit le dossier choisi comme étiquette principale — les fichiers sont déplacés automatiquement.",
-    aoSelectAll:'Tout sélectionner', aoClearSel:'○ Effacer', aoConf70:'≥ 70 % seulement',
+    aoFound:"<strong>{x}</strong> correspondances trouvées sur <strong>{y}</strong> pistes non étiquetées. Décochez celles que vous ne voulez pas. Chaque piste reçoit le dossier choisi comme étiquette principale, et les fichiers sont déplacés automatiquement.",
+    aoSelectAll:'Tout sélectionner', aoClearSel:'Effacer', aoConf70:'≥ 70 % seulement',
     aoApply:'Appliquer la sélection',
     aoNothing:'Aucune sélection',
     aoApplying:'Application',
@@ -13444,6 +13644,8 @@ const T = {
     rbNoMic:'Cet appareil ne prend pas en charge le microphone',
     rbMicDenied:'Accès au microphone refusé',
     rbMicFallback:'Impossible d\'atteindre le micro sélectionné - utilisation de {d} à la place',
+    rbMicSilent:'Le micro n\'envoie que du silence. Vérifiez l\'entrée choisie, que Windows autorise les applications de bureau à utiliser le micro (Paramètres > Confidentialité > Microphone) et qu\'aucun autre logiciel (une DAW en mode ASIO/exclusif) ne l\'accapare.',
+    rbMicLostTake:'Le micro s\'est déconnecté - l\'enregistrement s\'est arrêté. La prise jusqu\'à ce moment est conservée.',
     rbMicErrPermission:'L\'accès au microphone est bloqué - vérifiez les paramètres de confidentialité/microphone de votre système pour cette appli, puis réessayez',
     rbMicErrNotFound:'Aucun microphone détecté - vérifiez qu\'il est bien branché et réessayez',
     rbMicErrInUse:'Le microphone est déjà utilisé par une autre appli - fermez-la et réessayez',
@@ -13462,7 +13664,7 @@ const T = {
     rbRecordHintAt:"Enregistrement avec autotune par-dessus le beat - cliquez sur arrêter une fois terminé",
     rbNotes:'Notes',
     rbMixing:'Mixage de votre prise sur le beat…',
-    rbMixSaved:'{f} enregistré — cliquez pour écouter',
+    rbMixSaved:'{f} enregistré. Cliquez pour écouter',
     rbMixFailed:'Échec du mixage : {e}',
     rbEmptyTitle:'Rien de téléchargé pour le moment',
     rbEmptySub:"Téléchargez d'abord un beat, puis revenez ici pour parcourir votre bibliothèque au hasard.",
@@ -13470,7 +13672,7 @@ const T = {
     setupStockBody:'Choisissez un dossier et chaque téléchargement y sera classé automatiquement comme bibliothèque de travail principale. Modifiable à tout moment dans les Paramètres.',
     setupStockSkip:"Ignorer pour l'instant",
     setupStockChoose:'Choisir le dossier',
-    setupStockDone:'Dossier Stockpile défini — les téléchargements iront automatiquement là-bas',
+    setupStockDone:'Dossier Stockpile défini. Les téléchargements iront automatiquement là-bas',
     // Autotune (Beats aléatoires - Enregistrer une topline)
     rbAutotuneUnavailable:"L'autotune est indisponible pour le moment - enregistrement brut à la place",
     rbAutotuneChangeNextTake:'Prend effet à partir de votre prochain enregistrement',
@@ -13938,7 +14140,7 @@ async function sendTestCrashReport() {
       // SDK accepted the event; only delivery confirmation is missing.
       const idTail = j.event_id ? ' (id: ' + j.event_id.slice(0, 8) + ')' : '';
       const msg = j.warning
-        ? (t('crashReportTestQueued') || 'Test event queued — check Sentry in 1-2 min') + idTail
+        ? (t('crashReportTestQueued') || 'Test event queued. Check Sentry in 1-2 min') + idTail
         : (t('crashReportTestSent') || 'Test event sent') + idTail;
       showAppNotification(msg, j.warning ? 'info' : 'done', null, j.warning ? 9000 : 5000);
       showCrashReportDiag();
@@ -13974,10 +14176,10 @@ function applyEnginesStatusToUI(j) {
     el.style.color = '#e8e8e8';
   } else if (j.info && j.info.python) {
     // Marker exists but invalid (stale/old format). Tell the user it needs re-setup.
-    el.textContent = 'Setup is out-of-date — re-run setup to fix';
+    el.textContent = t('setupOutOfDate');
     el.style.color = '#f59e0b';
   } else {
-    el.textContent = 'Not installed — stem separator and transcription unavailable';
+    el.textContent = t('enginesNotInstalled');
     el.style.color = '#f59e0b';
   }
 }
@@ -14463,9 +14665,9 @@ function renderSettings() {
       const el = document.getElementById('about-version-desc');
       if (!el) return;
       if (s && s.currentVersion) {
-        el.textContent = 'v' + s.currentVersion + ' — ' + t('by') + ' Cynphull / Hood Knights';
+        el.textContent = 'v' + s.currentVersion + ' · ' + t('by') + ' Cynphull / Hood Knights';
       } else {
-        el.textContent = t('devBuild') + ' — ' + t('by') + ' Cynphull / Hood Knights';
+        el.textContent = t('devBuild') + ' · ' + t('by') + ' Cynphull / Hood Knights';
       }
     }).catch(() => {});
   }
@@ -14610,7 +14812,7 @@ async function viewLogs() {
           <button class="btn sm logs-tab" onclick="switchLogTab(1)">Setup</button>
           <button class="btn sm logs-tab" onclick="switchLogTab(2)">App</button>
           <div style="flex:1"></div>
-          <button class="btn sm" onclick="refreshLogs()">↻ Refresh</button>
+          <button class="btn sm" onclick="refreshLogs()">Refresh</button>
           <button class="btn sm" onclick="copyCurrentLog()">Copy</button>
         </div>
         <div style="font-size:11px;color:var(--hint);margin-bottom:8px;font-family:monospace;word-break:break-all" id="logs-pathline"></div>
@@ -14638,10 +14840,10 @@ function switchLogTab(idx) {
   const path = document.getElementById('logs-pathline');
   if (idx === 0) {
     if (path) path.textContent = j.paths?.server || '';
-    if (out) out.textContent = (j.server || '').trim() || '(empty — no server log activity yet)';
+    if (out) out.textContent = (j.server || '').trim() || '(empty: no server log activity yet)';
   } else if (idx === 1) {
     if (path) path.textContent = j.paths?.setup || '';
-    if (out) out.textContent = (j.setup || '').trim() || '(empty — no setup log; setup may not have run yet)';
+    if (out) out.textContent = (j.setup || '').trim() || '(empty: no setup log, setup may not have run yet)';
   } else {
     // Everything the renderer itself logs - every tab's diagnostics,
     // including Topliner's mic/monitor/pitch-correction activity
@@ -14650,7 +14852,7 @@ function switchLogTab(idx) {
     // every other part of the app already uses, instead of a separate
     // one-off log box living inside a single settings panel.
     if (path) path.textContent = j.paths?.app || '';
-    if (out) out.textContent = (j.app || '').trim() || '(empty — nothing logged yet this session)';
+    if (out) out.textContent = (j.app || '').trim() || '(empty: nothing logged yet this session)';
   }
   // Auto-scroll to bottom (most recent)
   if (out) out.scrollTop = out.scrollHeight;
@@ -14695,7 +14897,7 @@ async function repairHistory(silent) {
             ' repaired=' + data.repaired + ' needsReview=' + data.needsReview, 'info');
 
     if (data.repaired > 0) {
-      showAppNotification('<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-7 7 2 2 7-7a4 4 0 0 0 5.4-5.4L13 9l-2-2 2.5-2.5z"/></svg> ' + data.repaired + ' track(s) reconnected', 'done');
+      showAppNotification('<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-7 7 2 2 7-7a4 4 0 0 0 5.4-5.4L13 9l-2-2 2.5-2.5z"/></svg> ' + t('repairReconnectedN').replace('{n}', data.repaired), 'done');
       // Re-render only if repairs were made AND user can see the change.
       // The silent startup scan that returns repaired=0 must NOT trigger a
       // second render - that's the visible "jiggle" on app load.
@@ -14709,7 +14911,7 @@ async function repairHistory(silent) {
       showRepairReviewModal(data.reviewItems);
     } else if (data.needsReview > 0 && silent) {
       // Silent startup scan - don't pop the modal but tell the user via notification
-      showAppNotification('<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-7 7 2 2 7-7a4 4 0 0 0 5.4-5.4L13 9l-2-2 2.5-2.5z"/></svg> ' + data.repaired + ' linked, ' + data.needsReview + ' need review',
+      showAppNotification('<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-7 7 2 2 7-7a4 4 0 0 0 5.4-5.4L13 9l-2-2 2.5-2.5z"/></svg> ' + t('repairLinkedReview').replace('{n}', data.repaired).replace('{m}', data.needsReview),
         'info', () => showRepairReviewModal(data.reviewItems));
     }
 
@@ -14718,9 +14920,9 @@ async function repairHistory(silent) {
     if (desc) {
       if (data.repaired > 0) {
         desc.textContent = data.repaired + '/' + data.broken + ' ' + t('repairFixed') +
-          (data.needsReview > 0 ? ' · ' + data.needsReview + ' need review' : '');
+          (data.needsReview > 0 ? ' · ' + t('repairNeedReviewN').replace('{n}', data.needsReview) : '');
       } else if (data.needsReview > 0) {
-        desc.textContent = data.needsReview + ' tracks need review — click to pick';
+        desc.textContent = t('repairNeedReviewPick').replace('{n}', data.needsReview);
       } else {
         desc.textContent = t('repairOk');
       }
@@ -14903,7 +15105,7 @@ async function manualCheckForUpdates() {
     if (result.version && result.version !== current) {
       const msg = 'Update available: v' + result.version + ' (you have v' + current + ')';
       showAppNotification(msg, 'done');
-      if (desc) desc.textContent = msg + ' — see the banner at the top of the app.';
+      if (desc) desc.textContent = msg + ' (see the banner at the top of the app)';
     } else {
       const msg = 'You\'re up to date (v' + current + ')';
       showAppNotification(msg, 'ok');
@@ -15193,7 +15395,7 @@ function showRepairReviewModal(items) {
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
         <div>
           <div class="setup-title" style="font-size:24px;text-align:left;margin-bottom:2px">${t('rrTitle')}</div>
-          <div style="font-size:12px;color:var(--muted)">${items.length} track${items.length === 1 ? '' : 's'} need confirmation — pick the right file or skip</div>
+          <div style="font-size:12px;color:var(--muted)">${items.length} track${items.length === 1 ? '' : 's'} need confirmation. Pick the right file or skip</div>
         </div>
         <button class="btn xs" onclick="closeRepairReview()"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
@@ -15742,6 +15944,7 @@ function closeFolderView() {
 
 // Render the current spFvTracks using the active sort + search filter.
 function renderFolderTracks() {
+  folderFollowPlayList();   // search, sort or a change to the folder
   const list = document.getElementById('sp-fv-track-list');
   const countEl = document.getElementById('sp-fv-list-count');
   if (!list) return;
@@ -15822,7 +16025,7 @@ function renderFolderTracks() {
         </div>
         <div class="sp-fv-row-actions">
           <button onclick="folderViewOpenAnalysis(${tr.id})" title="${t('spOpenAnalysis') || 'Open full analysis'}"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></button>
-          <button onclick="folderViewRetag(${tr.id})" title="${t('spChangeFolder') || 'Move to another folder'}">↪</button>
+          <button onclick="folderViewRetag(${tr.id})" title="${t('spChangeFolder') || 'Move to another folder'}">${uiIcon('move')}</button>
           <button onclick="folderViewOpenInExplorer(${tr.id})" title="${t('spShowInExplorer') || 'Show in Explorer'}"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
           <button class="danger" onclick="folderViewUntag(${tr.id})" title="${t('spRemoveFromFolder') || 'Remove from this folder'}">×</button>
         </div>
@@ -15835,6 +16038,15 @@ function filterFolderTracks() {
   // Search input change handler. Re-renders without re-fetching.
   renderFolderTracks();
 }
+// Playback started from this folder follows its view (search + sort), like
+// History's (see retargetPlayList). Another folder's view never changes it.
+function folderFollowPlayList() {
+  try {
+    const ctx = globalPlayer && globalPlayer.context;
+    if (!ctx || ctx.source !== 'folder' || !spFvFolder || ctx.folderId !== spFvFolder.id) return;
+    globalPlayer.context = retargetPlayList(ctx, getVisibleFolderTracks());
+  } catch (e) { console.warn('folderFollowPlayList', e); }
+}
 
 // Inline audio preview using the global <audio> element. Click play on a
 // row to start; click again to pause; click another row to switch tracks.
@@ -15846,7 +16058,7 @@ function folderViewPlayTrack(trackId) {
   // (filtered + sorted) folder track list, not the raw cache.
   const visible = getVisibleFolderTracks();
   const idx = visible.findIndex(x => x.id === trackId);
-  playTrack(tr, { source: 'folder', tracks: visible, index: idx >= 0 ? idx : 0 });
+  playTrack(tr, { source: 'folder', folderId: spFvFolder && spFvFolder.id, tracks: visible, index: idx >= 0 ? idx : 0 });
 }
 
 // Get the currently visible folder tracks (after sort/filter) so prev/next
@@ -16419,9 +16631,25 @@ function shuffleBackPop(stack, tracks, currentIdx) {
 }
 function shufflePickNext(len, currentIdx, rand) {
   if (len < 2) return 0;
+  // The current track is not in this list (the list followed a new search,
+  // see retargetPlayList): any track may come next, the first one included.
+  if (currentIdx < 0 || currentIdx >= len) return Math.min(len - 1, Math.floor(rand() * len));
   // One draw, never the current track (no retry loop)
   const r = Math.floor(rand() * (len - 1));
   return r >= currentIdx ? r + 1 : r;
+}
+// Round 84 ("shuffling in playlist or while having a certain search should
+// apply to that search like spotify and not the full history"): the play
+// list was a snapshot taken when play was pressed, so a search typed
+// afterwards changed the screen but not what next/shuffle picked from. Now,
+// whenever the list the playback came from is redrawn (new search, folder
+// filter, sort, a delete), the play list becomes that list. The playing
+// track keeps playing; if it is not in the new list, index is -1, so next
+// starts the new list and shuffle may pick any of it.
+function retargetPlayList(ctx, newTracks) {
+  const cur = ctx && ctx.tracks ? ctx.tracks[ctx.index] : null;
+  const idx = cur ? newTracks.findIndex(t => t && t.id === cur.id) : -1;
+  return Object.assign({}, ctx, { tracks: newTracks, index: idx });
 }
 // ─── END SHUFFLE HISTORY CORE
 let shuffleBack = [];
@@ -16529,8 +16757,8 @@ function syncScrollLockButton() {
   const on = scrollLockEnabled();
   btn.classList.toggle('off', !on);
   btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-  btn.title = on ? (t('scrollLockTitleOn') || 'Following — click to browse freely while playing')
-                 : (t('scrollLockTitleOff') || 'Browse freely — click to follow the playing track');
+  btn.title = on ? (t('scrollLockTitleOn') || 'Following - click to browse freely while playing')
+                 : (t('scrollLockTitleOff') || 'Browsing freely - click to follow the playing track');
   // Swap the icon: solid anchor when locked, broken/slashed anchor when free.
   btn.innerHTML = on
     ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -16587,7 +16815,7 @@ async function loadMiniNotepad(historyId) {
   // Resolve the track title from whichever data source has it
   const tr = getMiniPlayerTrack();
   if (titleEl && tr) {
-    titleEl.textContent = (t('miniNotesFor') || 'Notes —') + ' ' + (tr.title || '').slice(0, 40);
+    titleEl.textContent = (t('miniNotesFor') || 'Notes for') + ' ' + (tr.title || '').slice(0, 40);
   }
   // Pull fresh notes from server - they may have been edited from elsewhere.
   //
@@ -17145,7 +17373,7 @@ const RB_AT_SCALES = ['chromatic', 'major', 'minor', 'harmonicMinor', 'melodicMi
 // report can be matched to the exact build unambiguously, no more
 // "it's from the new build" back-and-forth with no way to verify it.
 // Bump this string every time a build is delivered.
-const RB_BUILD_ID = 'r83';
+const RB_BUILD_ID = 'r85';
 try { rbLog('Topliner build: ' + RB_BUILD_ID); } catch (e) {}
 const NOTE_NAMES_RB = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 // Mirrors SCALE_INTERVALS in renderer/autotune-worklet.js exactly (that
@@ -17654,6 +17882,11 @@ function rbAutotuneDefaults() {
     reverbMix: 35, reverbDecay: 50, reverbDamping: 50, reverbPreDelayMs: 20,
   };
 }
+// Set once the autotune panel has been filled from saved settings. It was
+// never declared, so reading it before then (Monitor/Record as the first
+// action of a session) threw a ReferenceError (found by a TypeScript
+// undefined-name scan before the 0.7.45 release).
+let rbAutotunePanelPopulated = false;
 function rbAutotuneLoadSettings() {
   try {
     const raw = localStorage.getItem('fp_autotune');
@@ -18108,7 +18341,8 @@ async function rbSwitchMonitorDevice() {
   try { if (rbMicSource) rbMicSource.disconnect(); } catch (e) {}
   try { if (rbMonitorStream) rbMonitorStream.getTracks().forEach((tr) => tr.stop()); } catch (e) {}
   newStream.getAudioTracks().forEach((tr) => {
-    tr.onended = () => { if (rbMonitoring) rbStopMonitor(); };
+    tr.onended = () => { rbLog('Monitor: mic track ended unexpectedly after a device switch (device unplugged?).', 'warn'); if (rbMonitoring) rbStopMonitor(); };
+    rbWatchMicTrack(tr, 'Monitor');
   });
   rbMonitorStream = newStream;
   try {
@@ -18350,6 +18584,16 @@ async function rbEnsureWorklets(desiredRate) {
     }
     rbLog('Audio context running at ' + rbAudioCtx.sampleRate + 'Hz' +
           (desiredRate ? ' (mic reports ' + desiredRate + 'Hz)' : ' (mic rate unknown)'), 'info');
+    // Round 84: the system can suspend the context under us (sleep, audio
+    // service restart, output device change). Nothing was listening, so a
+    // take kept "recording" while no audio arrived. Log it and try to get
+    // it running again while something is live.
+    const ctx = rbAudioCtx;
+    ctx.onstatechange = () => {
+      if (ctx !== rbAudioCtx) return;
+      rbLog('Audio context is now ' + ctx.state + (rbRecording ? ' (recording)' : rbMonitoring ? ' (monitoring)' : '') + '.', ctx.state === 'running' ? 'info' : 'warn');
+      if (ctx.state === 'suspended' && (rbRecording || rbMonitoring)) ctx.resume().catch(() => {});
+    };
   }
   if (rbAudioCtx.state === 'suspended') { try { await rbAudioCtx.resume(); } catch (e) {} }
   if (!rbAutotuneWorkletReady) {
@@ -18649,6 +18893,8 @@ function rbStartLevelMeter(sourceNode) {
     rbMeterData = new Float32Array(rbLevelAnalyser.fftSize);
   }
   try { sourceNode.connect(rbLevelAnalyser); } catch (e) {}
+  // Each new stream gets a fresh silence check (and may warn once).
+  rbMicSilence = { zeroMs: 0, flagged: false, lastTs: 0, notified: false };
   if (!rbMeterRAF) rbDrawMeters();
 }
 
@@ -18665,6 +18911,56 @@ let rbMeterFillEls = null; // cached across frames - see rbDrawMeters
 let rbMeterDbEls = null;
 let rbMeterFrameCount = 0;
 
+// Round 84 ("look for how daws are connected to mics so they have no bugs").
+// A mic can open fine and still deliver nothing: Windows' "Let desktop
+// apps access your microphone" switched off, another program (a DAW in
+// exclusive/ASIO mode) holding the interface, a muted channel in the
+// interface's own mixer. In all of those the browser hands over exact
+// digital zeros and the take records silence with no error anywhere. A
+// real mic is never exactly zero - even a quiet room on a 24-bit interface
+// sits around -90 dBFS, and 16-bit capture still flickers 1 LSB - so
+// 3 s of exact zeros is a reliable "nothing is arriving" signal.
+// ─── BEGIN RB MIC HEALTH CORE ───
+const RB_SILENT_INPUT_MS = 3000;
+// state: { zeroMs, flagged }. Returns 'silent' once when the input has
+// been exact zeros for RB_SILENT_INPUT_MS, 'recovered' once when signal
+// comes back after that, otherwise null. dtMs is capped so a long gap
+// between meter frames (window hidden, rAF paused) never counts as silence.
+function rbMicSilenceStep(state, peak, dtMs) {
+  if (peak > 0) {
+    state.zeroMs = 0;
+    if (state.flagged) { state.flagged = false; return 'recovered'; }
+    return null;
+  }
+  state.zeroMs += Math.max(0, Math.min(dtMs, 250));
+  if (!state.flagged && state.zeroMs >= RB_SILENT_INPUT_MS) { state.flagged = true; return 'silent'; }
+  return null;
+}
+// ─── END RB MIC HEALTH CORE ───
+let rbMicSilence = { zeroMs: 0, flagged: false, lastTs: 0, notified: false };
+function rbCheckMicSilence(peak) {
+  const now = performance.now();
+  const dt = rbMicSilence.lastTs ? now - rbMicSilence.lastTs : 0;
+  rbMicSilence.lastTs = now;
+  const ev = rbMicSilenceStep(rbMicSilence, peak, dt);
+  if (ev === 'silent') {
+    rbLog('Mic is delivering pure digital silence (exact zeros for ' + (RB_SILENT_INPUT_MS / 1000) + ' s) - blocked by Windows privacy, held by another program, or a muted input.', 'warn');
+    // One notice per meter session - the meter log line repeats if it recurs.
+    if (!rbMicSilence.notified) { rbMicSilence.notified = true; showAppNotification(t('rbMicSilent'), 'warn', null, 12000); }
+  } else if (ev === 'recovered') {
+    rbLog('Mic signal is back.', 'info');
+  }
+}
+// Logs what the browser reports about a live mic track. 'mute' fires when
+// the source stops delivering (device taken by another program, driver
+// reset); the silence check above is what tells the user.
+function rbWatchMicTrack(tr, where) {
+  try {
+    tr.onmute = () => rbLog(where + ': mic track muted by the system (device taken by another program or the driver stopped delivering).', 'warn');
+    tr.onunmute = () => rbLog(where + ': mic track delivering again.', 'info');
+  } catch (e) {}
+}
+
 function rbDrawMeters() {
   rbMeterRAF = requestAnimationFrame(rbDrawMeters);
   if (!rbLevelAnalyser || !rbMeterData) return;
@@ -18676,6 +18972,7 @@ function rbDrawMeters() {
     if (a > peak) peak = a;
     sumSq += v * v;
   }
+  rbCheckMicSilence(peak);
   // Visuals refresh at ~30fps, not every single compositor frame - a VU-
   // style readout doesn't need 60fps, and skipping every other frame
   // halves the DOM work below for the entire time a meter is showing
@@ -18756,6 +19053,7 @@ async function rbArmMic() {
     if (rbMicOwned() || myGen !== rbArmGeneration) { abandon(result.stream); return; }
     rbApplyMicFallback(result, at.micDeviceId, at.micDeviceLabel);
     rbArmedStream = result.stream;
+    result.stream.getAudioTracks().forEach((tr) => rbWatchMicTrack(tr, 'Meter'));
     // Round 73: same as the record path - match the context to the mic's own
     // rate. Arming usually happens first, so getting it right here means the
     // later record start finds a context that already matches and never has
@@ -19237,6 +19535,7 @@ async function rbStartMonitorInner(myGen) {
   rbMonitorStream = stream;
   stream.getAudioTracks().forEach((tr) => {
     tr.onended = () => { rbLog('Monitor: mic track ended unexpectedly (device unplugged?).', 'warn'); if (rbMonitoring) rbStopMonitor(); };
+    rbWatchMicTrack(tr, 'Monitor');
   });
   try {
     rbConnectMonitorGraph(stream, at);
@@ -19457,7 +19756,15 @@ async function rbStartRecordingInner(myGen) {
   // user - route that through the exact same stop path so the UI/state
   // always lands back in a consistent "not recording" place.
   stream.getAudioTracks().forEach((tr) => {
-    tr.onended = () => { if (rbRecording) rbStopRecording(); };
+    tr.onended = () => {
+      if (!rbRecording) return;
+      // Round 84: say why the take stopped. What was captured up to here is
+      // kept and goes to review as usual.
+      rbLog('Record: mic track ended mid-take (device unplugged or driver reset) - stopping and keeping the take so far.', 'warn');
+      showAppNotification(t('rbMicLostTake'), 'warn', null, 10000);
+      rbStopRecording();
+    };
+    rbWatchMicTrack(tr, 'Record');
   });
 
   try {
@@ -21806,29 +22113,29 @@ function _renderUpdateBanner() {
 
   const version = (_updateInfo && _updateInfo.version) || '';
   if (_updateState === 'AVAILABLE') {
-    titleEl.textContent = 'Update available';
-    subEl.textContent = 'Version ' + version + ' — install when ready';
-    primaryBtn.textContent = 'Install';
+    titleEl.textContent = t('uiUpdateAvail');
+    subEl.textContent = t('updVersionInstall').replace('{v}', version);
+    primaryBtn.textContent = t('uiInstall');
     primaryBtn.disabled = false;
-    laterBtn.textContent = 'Later';
+    laterBtn.textContent = t('uiLater');
     laterBtn.disabled = false;
     progressEl.classList.add('hidden');
   } else if (_updateState === 'DOWNLOADING') {
-    titleEl.textContent = 'Downloading update…';
-    subEl.textContent = 'Version ' + version + ' · 0%';
-    primaryBtn.textContent = 'Installing…';
+    titleEl.textContent = t('updDownloading');
+    subEl.textContent = t('updVersion').replace('{v}', version) + ' · 0%';
+    primaryBtn.textContent = t('updInstalling');
     primaryBtn.disabled = true;
-    laterBtn.textContent = 'Hide';
+    laterBtn.textContent = t('updHide');
     laterBtn.disabled = false;
     progressEl.classList.remove('hidden');
     const fill = document.getElementById('update-banner-progress-fill');
     if (fill) fill.style.width = '0%';
   } else if (_updateState === 'READY') {
-    titleEl.textContent = 'Update ready';
-    subEl.textContent = 'Version ' + version + ' — restart to install';
-    primaryBtn.textContent = 'Restart';
+    titleEl.textContent = t('updReady');
+    subEl.textContent = t('updVersionRestart').replace('{v}', version);
+    primaryBtn.textContent = t('updRestart');
     primaryBtn.disabled = false;
-    laterBtn.textContent = 'Later';
+    laterBtn.textContent = t('uiLater');
     laterBtn.disabled = false;
     progressEl.classList.add('hidden');
   }
@@ -22339,7 +22646,9 @@ function convRenderList() {
     else st = '<span style="color:var(--hint)">' + escapeHtml(t('convQueued')) + '</span>';
     const bar = f.status === 'working'
       ? '<div style="height:3px;background:var(--border, rgba(255,255,255,.08));border-radius:2px;margin-top:6px"><div style="height:3px;width:' + (f.pct || 0) + '%;background:var(--accent, #7c5cff);border-radius:2px"></div></div>' : '';
-    const err = f.status === 'error' ? '<div style="font-size:12px;color:#e84040;margin-top:4px;word-break:break-all">' + escapeHtml(f.error || '') + '</div>' : '';
+    // The server's "no audio" message, in the user's language (0.7.45).
+    const errText = f.error === 'This file has no audio track.' ? t('convNoAudio') : (f.error || '');
+    const err = f.status === 'error' ? '<div style="font-size:12px;color:#e84040;margin-top:4px;word-break:break-all">' + escapeHtml(errText) + '</div>' : '';
     const rm = convBusy ? '' : '<button class="btn sm" onclick="convRemove(' + i + ')" title="Remove" aria-label="Remove" style="padding:0 10px">×</button>';
     return '<div style="padding:8px 0;border-top:1px solid var(--border, rgba(255,255,255,.06))">' +
       '<div class="row" style="gap:10px;align-items:center">' +
@@ -22413,8 +22722,12 @@ async function convStart() {
     convRenderList();
   }
   if (summary) {
+    // A warning, not an error: each failed file is shown in red in the list
+    // with its own reason, and the server reports the ones that are faults.
+    // As an error this summary was a second, reason-less report of the same
+    // failure (Sentry ELECTRON-K "0 converted, 1 failed").
     const msg = t('convSummary').replace('{ok}', summary.ok) + (summary.failed ? ', ' + t('convSummaryFailed').replace('{n}', summary.failed) : '');
-    showAppNotification(msg, summary.failed ? 'err' : 'ok', null, 4000);
+    showAppNotification(msg, summary.failed ? 'warn' : 'ok', null, 4000);
   }
 }
 
@@ -22506,6 +22819,7 @@ async function fetchProducerInfo(id) {
   // Keep the list's copy in step so the menu shows the link next time.
   const row = histData.find((h) => h.id === id);
   if (row) row.buy_url = j.buy || '';
+  _statedKeyCache.set(id, j.statedKey || null);
   return j;
 }
 async function buyBeatFromHistory(id) {
@@ -22518,8 +22832,8 @@ async function buyBeatFromHistory(id) {
     showAppNotification(t('buyLookupFailed') + ': ' + e.message, 'warn', null, 6000);
   }
 }
-const _PRODUCER_ICONS = { Instagram: '📷', TikTok: '🎵', X: '𝕏', YouTube: '▶', SoundCloud: '☁', Spotify: '🎧', Snapchat: '👻',
-  Facebook: 'f', Twitch: '🎮', Discord: '💬', WhatsApp: '📞', Links: '🔗', BeatStars: '🛒', Website: '🌐' };
+// Icon per link kind in "About the beatmaker"; any other kind gets 'external'.
+const _PRODUCER_ICONS = { YouTube: 'play', Links: 'link', BeatStars: 'cart', Website: 'globe' };
 async function openProducerAbout(id) {
   const row = histData.find((h) => h.id === id) || {};
   const overlay = document.createElement('div');
@@ -22544,21 +22858,22 @@ async function openProducerAbout(id) {
   // Every action is looked up in this array by index - no URL is ever put
   // into an attribute or run as code.
   const actions = [];
-  const btn = (label, fn, cls) => { actions.push(fn); return `<button class="btn sm ${cls || ''}" data-pa="${actions.length - 1}" style="margin:4px 6px 0 0">${escapeHtml(label)}</button>`; };
+  const btn = (label, fn, cls, ico) => { actions.push(fn); return `<button class="btn sm ${cls || ''}" data-pa="${actions.length - 1}" style="margin:4px 6px 0 0">${ico ? uiIcon(ico) : ''}${escapeHtml(label)}</button>`; };
   const producer = j.channel || row.channel || '';
   let html = `<div style="font-size:18px;font-weight:600;color:var(--white)">${escapeHtml(producer || '?')}</div>
     <div style="font-size:12px;color:var(--hint);margin-top:2px">${escapeHtml(t('aboutFrom'))} “${escapeHtml(j.title || row.title || '')}”</div>`;
-  if (j.buy) html += `<div style="margin-top:12px">${btn('🛒 ' + t('aboutBuy') + ' (' + (j.buyHost || _hostOfUrl(j.buy)) + ')', () => openExternalLink(j.buy), 'pri')}</div>`;
+  if (j.statedKey) html += `<div class="hist-ctx-head-k" style="margin-top:6px">${escapeHtml(statedKeyText(j.statedKey, row))}</div>`;
+  if (j.buy) html += `<div style="margin-top:12px">${btn(t('aboutBuy') + ' (' + (j.buyHost || _hostOfUrl(j.buy)) + ')', () => openExternalLink(j.buy), 'pri', 'cart')}</div>`;
   if (j.socials && j.socials.length) {
     html += '<div style="margin-top:10px">' + j.socials.map((s) =>
-      btn((_PRODUCER_ICONS[s.kind] || '🔗') + ' ' + s.kind + (s.handle && s.kind !== 'Website' ? ' · ' + s.handle : s.kind === 'Website' ? ' · ' + s.handle : ''), () => openExternalLink(s.url))).join('') + '</div>';
+      btn(s.kind + (s.handle ? ' · ' + s.handle : ''), () => openExternalLink(s.url), '', _PRODUCER_ICONS[s.kind] || 'external')).join('') + '</div>';
   } else if (!j.buy) {
     html += `<div style="margin-top:12px;color:var(--muted)">${escapeHtml(t('aboutNoLinks'))}</div>`;
   }
   html += '<div style="margin-top:12px">';
   if (producer) html += btn(t('aboutCopyCredit'), () => navigator.clipboard.writeText('prod. by ' + producer).then(() => showAppNotification(t('aboutCredited'), 'ok', null, 1500)).catch(() => {}));
   if (j.email) html += btn(t('aboutCopyEmail') + ' · ' + j.email, () => navigator.clipboard.writeText(j.email).then(() => showAppNotification(t('copied'), 'ok', null, 1500)).catch(() => {}));
-  if (j.youtubeUrl) html += btn('▶ ' + t('aboutOpenVideo'), () => openExternalLink(j.youtubeUrl));
+  if (j.youtubeUrl) html += btn(t('aboutOpenVideo'), () => openExternalLink(j.youtubeUrl), '', 'play');
   html += '</div>';
   if (j.buy || (j.socials && j.socials.length)) html += `<div class="modal-detail" style="margin-top:12px">${escapeHtml(t('aboutNote'))}</div>`;
   body.innerHTML = html;

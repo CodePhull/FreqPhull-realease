@@ -28,6 +28,14 @@ const cases = [
   ['YouTube URL keeps only the host', 'failed https://www.youtube.com/watch?v=VHtsNOp4BhI&list=RDx now', 'failed https://www.youtube.com/<url> now'],
   ['short youtu.be link', 'https://youtu.be/VHtsNOp4BhI', 'https://youtu.be/<url>'],
   ['Windows user name in a path', 'C:\\Users\\Kevin Smith\\Music\\a.mp3', 'C:\\Users\\<user>\\Music\\a.mp3'],
+  // Round 84, Sentry ELECTRON-J: yt-dlp prints the path with DOUBLED
+  // backslashes; the one-backslash rule let the real user name through.
+  ['doubled backslashes (ELECTRON-J, yt-dlp / JSON)',
+    "ERROR: unable to open for writing: [Errno 2] No such file or directory: 'C:\\\\Users\\\\Kevin Smith\\\\Downloads\\\\.fp-dl-1793144521846-8f1wk0\\\\09O5snXXPyo.webm.part'",
+    "ERROR: unable to open for writing: [Errno 2] No such file or directory: 'C:\\\\Users\\\\<user>\\\\Downloads\\\\.fp-dl-1793144521846-8f1wk0\\\\09O5snXXPyo.webm.part'"],
+  ['lower-case drive and folder', 'c:\\users\\kevin smith\\music\\a.wav', 'c:\\users\\<user>\\music\\a.wav'],
+  ['Windows path with forward slashes', 'C:/Users/Kevin Smith/Music/a.wav', 'C:/Users/<user>/Music/a.wav'],
+  ['8.3 short user folder', 'C:\\Users\\KEVINS~1\\AppData\\Local\\Temp\\x.wav', 'C:\\Users\\<user>\\AppData\\Local\\Temp\\x.wav'],
   ['e-mail address', 'contact kev.smith@gmail.com please', 'contact <email> please'],
   ['public IPv4', 'connect ETIMEDOUT 84.12.200.7:443', 'connect ETIMEDOUT <ip>:443'],
   ['IPv6', 'via 2001:0db8:85a3:0000:0000:8a2e:0370:7334 x', 'via <ip> x'],

@@ -951,6 +951,147 @@ def _load_key_model():
             with open(fp,'rb') as f: return pickle.load(f)
     return None
 
+# ─── BEGIN KEY RELATIVE MINOR CORE ───────────────────────────────────────────
+# Round 84. Measured on 653 library beats whose producer wrote the key in the
+# YouTube description (636 minor, 17 major), the detector above got 51.0%
+# exact, and its biggest single mistake class was answering a MAJOR key for a
+# minor beat (relative major 51x, major a minor-sixth up 37x, parallel 24x).
+# Fix: a second opinion that only ever speaks when the detector says MAJOR.
+# It compares the track's drum-free (HPSS) treble and bass chroma against a
+# minor profile LEARNED from those beats, and a major profile that is the
+# same profile moved to major (b3->3, b6->6, b7->7) so the major side is not
+# starved of data (only 17 major labels existed - a learned major profile
+# was measured useless: 0-3 of 17). When the learned minor clearly beats the
+# learned major (by KEY_MINOR_MARGIN), the answer becomes that minor key.
+# Leave-one-out on the library: 51.0% -> 60.5% exact (minor 327 -> 392/636);
+# cost: major 6 -> 3/17 there. On 72 synthetic progressions (24 keys, with
+# and without drums) the total stayed 58/72 (major 30 -> 29, minor 28 -> 29).
+# Second step (key_ranker_check, request "get 70-80% exact"): a scorer
+# TRAINED on those beats ranks all 24 keys from the same chroma - one weight
+# per chroma bin, rotated to each candidate tonic; a major candidate's bins
+# are mapped onto minor positions (3<->b3, 6<->b6, 7<->b7) so the 17 major
+# labels don't need their own weights, plus one major bias. Softmax over the
+# 24 candidates, cross-entropy, L2 1e-2, standardised inputs, Adam.
+#   - The root of a MINOR answer is the scorer's best minor key.
+#   - A MAJOR answer is kept (with its own root) unless the scorer's best
+#     major is more than KEY_MAJOR_VETO below its best minor; then minor.
+# Why both: the pipeline answered "major" 74 times on the library and was
+# right 3 times; the scorer alone answered major 0 times (75.0%, but 0/17
+# majors and 14/36 clean synthetic majors). Each veto is measured 10-fold
+# cross-validated on the library and on 72 synthetic progressions:
+#   veto 2.0: 75.0%, majors 2/17, synthetic major 25/36 minor 33/36
+#   veto 3.0: 73.4%, majors 2/17, synthetic major 27/36 minor 31/36  <- chosen
+#   veto 3.5: 70.8%, majors 2/17, synthetic major 28/36 minor 30/36
+#   (before this step: 66.2%, majors 3/17, synthetic 29/36 + 29/36)
+# 3.0 gives up 2 clean synthetic majors, 2.0 would give up 4. The earlier
+# fifth check (66.0%) is superseded: the scorer now picks every minor root.
+# Tried and dropped: a sub-bass (30-110 Hz, 32768-point FFT) chroma and a
+# dominant-bass-note histogram for 808 roots - no gain (73.7-74.9% vs 75.0%).
+KEY_MINOR_MARGIN = 0.03
+KEY_MAJOR_VETO = 3.0
+KEY_RANKER_W = np.array([
+    # treble, tonic first
+    27.2678, -29.4868, 5.7194, 30.0077, -20.2650, -8.9727, -9.9348, 22.0740, 3.2548, -10.2623, -10.2229, 0.8208,
+    # bass, tonic first
+    11.4421, -6.4337, -1.8046, 0.4375, 3.0760, -6.9932, 6.0636, 7.1252, 0.9760, -9.7416, -4.3230, 0.1759,
+    # major bias
+    -3.2590])
+_KEY_MAJ_TO_MIN = [0, 1, 2, 4, 3, 5, 6, 7, 9, 8, 11, 10]
+KEY_FEAT_SR = 22050
+KEY_LEARNED_MINOR = np.array([
+    # treble 180-5000 Hz, tonic first
+    0.10227, 0.0682, 0.09565, 0.09245, 0.07085, 0.08438, 0.07017, 0.10679, 0.0781, 0.0754, 0.08247, 0.07327,
+    # bass 50-220 Hz (weight 0.5 already applied), tonic first
+    0.06544, 0.0345, 0.03807, 0.04172, 0.03649, 0.0424, 0.03341, 0.05976, 0.04639, 0.03216, 0.03397, 0.03568])
+_KEY_PARALLEL = [0, 1, 2, 4, 3, 5, 6, 7, 9, 8, 11, 10]
+KEY_LEARNED_MAJOR = np.concatenate([KEY_LEARNED_MINOR[:12][_KEY_PARALLEL], KEY_LEARNED_MINOR[12:][_KEY_PARALLEL]])
+
+def harmonic_band_chroma(mono, sr, n_fft=8192, hop=2048, bass_w=0.5):
+    """24-dim: treble chroma (sums to 1) then bass chroma (sums to bass_w),
+    from a harmonic-only (median-filter HPSS) spectrum, tuning-corrected,
+    each frame peak-normalised so loud bars do not outvote quiet ones."""
+    x = np.asarray(mono, dtype=np.float64)
+    if sr != KEY_FEAT_SR:
+        g = int(np.gcd(int(sr), KEY_FEAT_SR)); x = resample_poly(x, KEY_FEAT_SR // g, int(sr) // g)
+    sr = KEY_FEAT_SR
+    pk = np.max(np.abs(x)) if len(x) else 0.0
+    if pk <= 0 or len(x) < n_fft + hop: return None
+    x = x / pk
+    nfr = 1 + (len(x) - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(nfr)[:, None]
+    S = np.abs(np.fft.rfft(x[idx] * np.hanning(n_fft), axis=1)).T
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    # Nothing above 5 kHz is read. Keeping 8 bins of headroom (the vertical
+    # median's half-width) makes this cut exact while halving the filtering.
+    top_bin = int(np.searchsorted(freqs, 5000.0, side='right')) + 8
+    S = S[:top_bin]; freqs = freqs[:top_bin]
+    H = median_filter(S, size=(1, 17)); P = median_filter(S, size=(17, 1))
+    S = S * (H ** 2 / (H ** 2 + P ** 2 + 1e-12))
+    band = (freqs >= 80) & (freqs <= 2000)
+    mid = 69 + 12 * np.log2(freqs[band] / 440.0); dev = mid - np.round(mid)
+    wts = np.sum(S[band] ** 2, axis=1); top = np.argsort(wts)[::-1][:200]
+    tuning = np.angle(np.sum(wts[top] * np.exp(2j * np.pi * dev[top]))) / (2 * np.pi)
+    out = []
+    for lo, hi in ((180, 5000), (50, 220)):
+        m = (freqs >= lo) & (freqs <= hi)
+        midi = 69 + 12 * np.log2(freqs[m] / 440.0) - tuning
+        near = np.round(midi); d = midi - near
+        M = np.zeros((12, int(m.sum())))
+        M[near.astype(int) % 12, np.arange(int(m.sum()))] = np.cos(np.pi * d) ** 2 * (np.abs(d) < 0.5)
+        C = M @ np.sqrt(S[m])
+        e = C.sum(axis=0); keep = e > np.percentile(e, 20)
+        if not np.any(keep): return None
+        c = (C[:, keep] / (C[:, keep].max(axis=0, keepdims=True) + 1e-12)).mean(axis=1)
+        out.append(c / (c.sum() + 1e-12))
+    return np.concatenate([out[0], bass_w * out[1]])
+
+def _key_corr(a, b):
+    a = a - a.mean(); b = b - b.mean(); d = np.linalg.norm(a) * np.linalg.norm(b)
+    return float(a @ b / d) if d > 0 else 0.0
+
+def learned_key_scores(v24):
+    """Best (score, root) per mode against the learned profiles."""
+    best = {}
+    for mode, prof in (('major', KEY_LEARNED_MAJOR), ('minor', KEY_LEARNED_MINOR)):
+        for r in range(12):
+            rv = np.concatenate([np.roll(v24[:12], -r), np.roll(v24[12:], -r)])
+            s = _key_corr(rv, prof)
+            if mode not in best or s > best[mode][0]: best[mode] = (s, NOTES[r])
+    return best
+
+def relative_minor_check(key, mode, v24, margin=KEY_MINOR_MARGIN):
+    """Returns (key, mode, overridden). Only a MAJOR answer can change."""
+    if mode != 'major' or v24 is None: return key, mode, False
+    b = learned_key_scores(v24)
+    if b['minor'][0] > b['major'][0] + margin: return b['minor'][1], 'minor', True
+    return key, mode, False
+
+def key_ranker_scores(v24):
+    """24 scores: index 0-11 = C..B minor, 12-23 = C..B major."""
+    t = v24[:12] / (np.sum(v24[:12]) + 1e-12); b = v24[12:] / (np.sum(v24[12:]) + 1e-12)
+    out = np.zeros(24)
+    for mi, mode in enumerate(('minor', 'major')):
+        for r in range(12):
+            x = []
+            for blk in (t, b):
+                v = np.roll(blk, -r)
+                if mode == 'major': v = v[_KEY_MAJ_TO_MIN]
+                x.append(v - v.mean())
+            x.append([1.0 if mode == 'major' else 0.0])
+            out[mi * 12 + r] = float(np.concatenate(x) @ KEY_RANKER_W)
+    return out
+
+def key_ranker_check(key, mode, v24, veto=KEY_MAJOR_VETO):
+    """Returns (key, mode, changed). A minor answer takes the scorer's best
+    minor root; a major one stays unless the scorer vetoes it."""
+    if v24 is None or key not in NOTES or mode not in ('major', 'minor'): return key, mode, False
+    s = key_ranker_scores(v24)
+    bmin = int(np.argmax(s[:12])); bmaj = int(np.argmax(s[12:]))
+    if mode == 'major' and s[12 + bmaj] > s[bmin] - veto: return key, mode, False
+    new = (NOTES[bmin], 'minor')
+    return new[0], new[1], new != (key, mode)
+# ─── END KEY RELATIVE MINOR CORE ─────────────────────────────────────────────
+
 # ── Main key detection ────────────────────────────────────────────────────────
 def detect_key(samples, sr):
     global _KEY_MODEL
@@ -1041,6 +1182,22 @@ def detect_key(samples, sr):
     else:
         best_k,best_m=pv_key,pv_mode; conf=pv_conf
 
+    # ── Second opinions (Round 84, see the CORE above) ───────────────────────
+    # 1. a MAJOR answer may become a minor; 2. the trained scorer picks the
+    # minor root, or vetoes a major it finds unlikely.
+    # key_before keeps the detector's own answer for the candidate list.
+    key_before=None
+    try:
+        v24=harmonic_band_chroma(mono,sr)
+        rk,rm,flipped=relative_minor_check(best_k,best_m,v24)
+        fk,fm,moved=key_ranker_check(rk,rm,v24)
+        if flipped or moved:
+            key_before=(best_k,best_m); best_k,best_m=fk,fm
+            conf=conf*(0.85 if flipped else 1.0)*(0.9 if moved else 1.0)
+    except Exception as e:
+        import sys as _sys
+        print(f'[warn] key second opinion failed: {e}', file=_sys.stderr)
+
     # ── Top-3 candidates ─────────────────────────────────────────────────────
     # Merge ML probs + profile votes for best top-3
     seen=set(); top3=[]
@@ -1061,6 +1218,17 @@ def detect_key(samples, sr):
                 top3.append({'key':note,'mode':mode,'score':round(float(sc),3),
                              'camelot':CAMELOT.get(kid,'—')})
             if len(top3)>=3: break
+
+    # When a second opinion changed the answer, the list leads with the
+    # answer and keeps the detector's own answer right behind it, so it is
+    # one look away if that one was right.
+    if key_before is not None:
+        def _cand(k,m,sc):
+            return {'key':k,'mode':m,'score':sc,'camelot':CAMELOT.get(f'{k} {m}','—')}
+        rest=[c for c in top3 if (c['key'],c['mode']) not in ((best_k,best_m),key_before)]
+        old=next((c for c in top3 if (c['key'],c['mode'])==key_before),None)
+        top3=[_cand(best_k,best_m,round(float(conf),3)), old or _cand(key_before[0],key_before[1],0.0)]+rest
+        top3=top3[:3]
 
     # Section analysis uses raw mono (HPSS removed - too slow, not needed for key)
     harmonic=mono

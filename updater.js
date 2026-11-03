@@ -336,4 +336,43 @@ function setupUpdater(opts) {
   }, 4 * 60 * 60 * 1000);
 }
 
-module.exports = { setupUpdater };
+// ─── BEGIN RESCUE VERSION CORE ───
+// true when dotted version a is newer than b ("0.7.43" > "0.7.42").
+function isNewerVersion(a, b) {
+  const pa = String(a).split(/[.+-]/).map((n) => parseInt(n, 10) || 0);
+  const pb = String(b).split(/[.+-]/).map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+}
+// ─── END RESCUE VERSION CORE ───
+
+// Round 82: 0.7.42 shipped with a server that crashed on every start. Its
+// users could not update from inside the app: updates only download after
+// a click on the banner, and the banner sat under the loading screen. When
+// the backend gives up, main.js calls this: if a newer version is published
+// it is downloaded and installed without waiting for a click (onStart opens
+// the branded updater window, which shows the progress). Resolves true when
+// the install is under way, false when there is nothing newer (or it failed),
+// so the caller falls back to its error dialog.
+async function rescueUpdate(onStart) {
+  const { app } = require('electron');
+  if (!app.isPackaged) return false;
+  try {
+    const result = await autoUpdater.checkForUpdates();
+    const v = result && result.updateInfo && result.updateInfo.version;
+    if (!v || !isNewerVersion(v, app.getVersion())) {
+      mainLog('[updater] rescue: no newer version than ' + app.getVersion());
+      return false;
+    }
+    mainLog('[updater] rescue: backend down, installing ' + v + ' without waiting for a click');
+    try { if (onStart) onStart(v); } catch {}
+    await autoUpdater.downloadUpdate();
+    autoUpdater.quitAndInstall(true, true);
+    return true;
+  } catch (e) {
+    mainLog('[updater] rescue failed: ' + (e && e.message));
+    return false;
+  }
+}
+
+module.exports = { setupUpdater, rescueUpdate, isNewerVersion };

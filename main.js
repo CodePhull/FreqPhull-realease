@@ -14,7 +14,7 @@ const { fork } = require('child_process');
 // can't read files or history through 127.0.0.1:47891. See LOCAL API
 // GUARD in server.js.
 const LOCAL_API_TOKEN = require('crypto').randomBytes(24).toString('hex');
-const { setupUpdater } = require('./updater.js');
+const { setupUpdater, rescueUpdate } = require('./updater.js');
 const sentry = require('./sentry-init.js');
 
 // One-time cleanup: earlier builds wrote a privacy.json with the
@@ -510,6 +510,9 @@ const RENDERER_INVENTORY_JS = `(() => {
   buf('rbReviewBeatBuf (Topliner beat)', () => rbReviewBeatBuf);
   buf('rbReviewVocalBuf (Topliner take)', () => rbReviewVocalBuf);
   buf('rbGraphOriginalVocalBuf (Graph Mode original)', () => rbGraphOriginalVocalBuf);
+  // Separated stems decoded for the Mini-DAW (freed when it closes). A
+  // 1.43 GB peak after opening stems in the DAW was invisible here before.
+  try { for (const k of Object.keys(sepAudioMap || {})) buf('stem ' + k + ' (Mini-DAW)', () => sepAudioMap[k].buffer); } catch (e) {}
   try {
     let n = 0;
     for (const c of (rbRecChunks || [])) for (const a of (c.channels || [])) n += a ? a.length : 0;
@@ -911,19 +914,28 @@ function startBackend() {
             uptimeS: Math.round(process.uptime()),
             packaged: app.isPackaged,
           });
-          try {
-            dialog.showErrorBox(
-              'Freq.Phull backend keeps crashing',
-              'The backend process has crashed 5 times in a row. ' +
-              'This usually means the install is corrupted or an ' +
-              'antivirus has quarantined a required file.\n\n' +
-              'Try:\n' +
-              '  1. Reinstall Freq.Phull from the latest installer\n' +
-              '  2. Add the install folder to Windows Defender exclusions\n' +
-              '  3. Check the log file:\n     %APPDATA%\\freqphull\\logs\\'
-            );
-          } catch {}
-          setTimeout(() => app.exit(3), 500);
+          // Round 82: a broken release (0.7.42) left its users stuck - the
+          // only way out was a manual reinstall. If a newer version is
+          // published, install it now; the dialog is the fallback.
+          rescueUpdate((v) => {
+            log('Backend down - installing ' + v + ' to recover');
+            try { openUpdaterWindow({ phase: 'downloading', update: v, installed: app.getVersion(), progress: 0 }); } catch {}
+          }).then((rescuing) => {
+            if (rescuing) return;
+            try {
+              dialog.showErrorBox(
+                'Freq.Phull backend keeps crashing',
+                'The backend process has crashed 5 times in a row. ' +
+                'This usually means the install is corrupted or an ' +
+                'antivirus has quarantined a required file.\n\n' +
+                'Try:\n' +
+                '  1. Reinstall Freq.Phull from the latest installer\n' +
+                '  2. Add the install folder to Windows Defender exclusions\n' +
+                '  3. Check the log file:\n     %APPDATA%\\freqphull\\logs\\'
+              );
+            } catch {}
+            setTimeout(() => app.exit(3), 500);
+          });
           return;
         }
         log('Backend crashed, restarting in 2s (attempt ' + backendRestartCount + '/5)...');
@@ -946,7 +958,23 @@ ipcMain.on('win-close', () => {
   // Hide to tray instead of close
   if (mainWindow) mainWindow.hide();
 });
-ipcMain.on('open-path', (_, p) => shell.openPath(p));
+// Round 84: open-path is only ever used for folders and for audio the user
+// clicked (stems, Stockpile tracks). shell.openPath RUNS programs, so a path
+// that is neither a folder nor media is shown in its folder instead.
+// ─── BEGIN OPEN PATH SAFETY CORE ───
+const OPENABLE_MEDIA_RE = /\.(mp3|wav|wave|flac|ogg|oga|opus|m4a|aac|wma|aif|aiff|aifc|alac|mp4|m4v|mov|mkv|webm|avi|png|jpe?g|webp|gif|bmp)$/i;
+function openPathAction(p, isDir) {
+  if (isDir) return 'open';
+  return OPENABLE_MEDIA_RE.test(String(p || '')) ? 'open' : 'reveal';
+}
+// ─── END OPEN PATH SAFETY CORE ───
+ipcMain.on('open-path', (_, p) => {
+  if (typeof p !== 'string' || !p) return;
+  let isDir = false;
+  try { isDir = fs.statSync(p).isDirectory(); } catch {}
+  if (openPathAction(p, isDir) === 'open') shell.openPath(p);
+  else { log('open-path: not a folder or media, revealing instead: ' + p); try { shell.showItemInFolder(p); } catch {} }
+});
 // Highlight a file inside its parent folder in the OS file explorer.
 // `showItemInFolder` is the built-in Electron API for exactly this.
 ipcMain.on('show-in-folder', (_, p) => {

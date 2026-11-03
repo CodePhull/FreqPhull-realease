@@ -65,7 +65,11 @@ const SCRUB_PATTERNS = [
   // (Lookarounds instead of \b: tools/xref.py reads "\b(" as a call to b().)
   [/(?<![\d.])(?!127\.0\.0\.1(?!\d))(?:\d{1,3}\.){3}\d{1,3}(?!\d)/g, '<ip>'],
   [/(?<![0-9a-f:])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?![0-9a-f:])/gi, '<ip>'],
-  [/([A-Za-z]:\\Users\\)[^\\]+/g, '$1<user>'],
+  // Round 84 (Sentry ELECTRON-J): yt-dlp and JSON print Windows paths with
+  // DOUBLED backslashes ('C:\\Users\\Knights Zody\\...'), and the old rule
+  // matched exactly one, so the real user name reached Sentry. Any run of
+  // backslashes or slashes, any case (users / Users / USERS).
+  [/([A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+))[^\\/"'\r\n]+/gi, '$1<user>'],
   [/(\/Users\/)[^/]+/g, '$1<user>'],
   [/(\/home\/)[^/]+/g, '$1<user>'],
   [/(file:\/\/\/[A-Za-z]:\/Users\/)[^/]+/gi, '$1<user>'],

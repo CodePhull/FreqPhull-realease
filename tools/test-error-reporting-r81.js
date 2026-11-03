@@ -10,6 +10,15 @@
 //
 // Run:  node tools/test-error-reporting-r81.js
 'use strict';
+// The id Chromium gives the app's bundled extension folder (unpacked ids are
+// derived from the folder path; see LOCAL API GUARD CORE). The test server's
+// bundled copy is ROOT/extension, which it trusts.
+function bundledExtId() {
+  let s = require('path').resolve(__dirname, '..', 'extension');
+  if (process.platform === 'win32' && /^[a-z]:/.test(s)) s = s[0].toUpperCase() + s.slice(1);
+  const hex = require('crypto').createHash('sha256').update(Buffer.from(s, process.platform === 'win32' ? 'utf16le' : 'utf8')).digest('hex').slice(0, 32);
+  return [...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+}
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -106,7 +115,7 @@ function req(port, method, p, body, headers) {
 
       // Streaming error from a real route (the converter's NDJSON).
       await req(PORT, 'POST', '/convert', { files: [path.join(work, 'missing.wav')], format: 'mp3' },
-        { Origin: 'chrome-extension://abcdefghijklmnop' });
+        { Origin: 'chrome-extension://' + bundledExtId() });
       await new Promise((r) => setTimeout(r, 200));
       check('a failed file in a stream is reported with its route',
         reports().some((l) => /server\.stream POST \/convert: File not found/.test(l)), reports().slice(before).join(' | '));

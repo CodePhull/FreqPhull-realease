@@ -1,6 +1,42 @@
 const $=id=>document.getElementById(id);
 const API='http://127.0.0.1:47891';
 
+// ── Browser notes (v4.6.2) ────────────────────────────────────────────────────
+// The app only accepts extensions it knows: loaded from the folder it set up
+// (or its bundled copy), or allowed by the user in the app window. A copy
+// loaded from another folder gets "403 Forbidden" from the app's guard on
+// every POST (its GETs still pass, so it would look online and silently
+// fail). Any 403 from the guard - body {"error":"Forbidden"} - shows one
+// clear banner pointing at the app's Allow notice. Brave can also block
+// requests to 127.0.0.1 (Shields / its "Localhost access" setting); not
+// measured here, so the offline message only names where to look in Brave.
+// ─── BEGIN BROWSER NOTES CORE ───
+function isGuardRefusal(url,status,body){
+  return status===403 && String(url||'').indexOf(API)===0 && !!body && body.error==='Forbidden';
+}
+// ─── END BROWSER NOTES CORE ───
+let IS_BRAVE=false;
+try{ if(navigator.brave&&navigator.brave.isBrave) navigator.brave.isBrave().then(b=>{IS_BRAVE=!!b;}).catch(()=>{}); }catch(e){}
+function showRefusedBanner(){
+  if(document.querySelector('.refused-msg'))return;
+  const div=document.createElement('div');
+  div.className='refused-msg';
+  const b=document.createElement('b'); b.textContent='The Freq.Phull app has not allowed this copy yet';
+  div.appendChild(b);
+  div.appendChild(document.createTextNode('It was loaded from a folder the app does not know. In the Freq.Phull app window, click the "asked to connect" notice to allow it, then reopen this panel.'));
+  const p0=$('p0'); if(p0) p0.insertBefore(div,p0.firstChild);
+}
+const _fetch=window.fetch.bind(window);
+window.fetch=function(u,o){
+  return _fetch(u,o).then(r=>{
+    const url=typeof u==='string'?u:(u&&u.url);
+    if(r.status===403&&String(url||'').indexOf(API)===0){
+      r.clone().json().then(j=>{ if(isGuardRefusal(url,r.status,j)) showRefusedBanner(); }).catch(()=>{});
+    }
+    return r;
+  });
+};
+
 // ── Error reporting (v4.6.0) ──────────────────────────────────────────────────
 // Crashes in this panel and every red status message are sent to the local
 // Freq.Phull app, which reports them to Sentry with the app's own privacy
@@ -127,6 +163,8 @@ document.addEventListener('DOMContentLoaded',()=>{
   $('rm').addEventListener('change',renderRef);
   $('hsrch').addEventListener('input',renderHist);
   $('clearBtn').addEventListener('click',clearH);
+  // The version in Settings was typed by hand and sat at v4.3.2 for months.
+  try { const ev = document.getElementById('ext-ver'); if (ev) ev.textContent = 'v' + chrome.runtime.getManifest().version; } catch {}
 
   // Settings selects — wired here because MV3 CSP blocks inline onchange
   // attributes in extension pages (the old inline handler never fired).
@@ -141,8 +179,8 @@ document.addEventListener('DOMContentLoaded',()=>{
     autoAnalyzeAfterDownload = !!e.target.checked;
     try { chrome.storage.local.set({ autoAnalyzeAfterDownload }); } catch {}
     showNotification(autoAnalyzeAfterDownload
-      ? 'Auto-analyze ON — last finishing download will open in the player'
-      : 'Auto-analyze OFF — downloads stay quiet, use Open on a row to analyze',
+      ? 'Auto-analyze ON: the last download to finish opens in the player'
+      : 'Auto-analyze OFF: downloads stay quiet. Use Open on a row to analyze',
       'info');
   });
   // Playlist picker (all wired here — MV3 CSP blocks inline handlers)
@@ -206,33 +244,63 @@ function setQueueAutoclear(hours){
 // ══════════════════════════════════════════════════════════════
 // BACKEND CONNECTION
 // ══════════════════════════════════════════════════════════════
-function checkBackend(){
+// v4.6.1 ("sometimes extension and backend lose connection"): Chrome opens at
+// most 6 connections to one server, and each running download and analysis
+// keeps one open for its progress. Measured in Chromium: with 6 open, a
+// health check waits in Chrome's own queue and times out at 2 s while the
+// app is fine - one such check used to flip the panel to "Engine offline"
+// for at least 10 s, mid-download. Now any message from the app (progress,
+// a finished request) proves it is running, and "offline" needs two failed
+// checks in a row with nothing heard for 20 s.
+// ─── BEGIN BACKEND LIVENESS CORE ───
+const LIVENESS_WINDOW_MS = 20000;
+// 'online' | 'offline' | 'keep' (keep showing what is shown) after a health check.
+function backendVerdict(checkOk, consecutiveFails, msSinceContact) {
+  if (checkOk) return 'online';
+  if (msSinceContact < LIVENESS_WINDOW_MS) return 'online';   // streams are talking: it is up
+  return consecutiveFails >= 2 ? 'offline' : 'keep';
+}
+// ─── END BACKEND LIVENESS CORE ───
+let lastServerContact=0, healthFails=0;
+function noteServerContact(){
+  lastServerContact=Date.now();
+  if(!backendOnline) showBackendState('online');
+}
+function showBackendState(state){
   const dot=$('backendDot'),txt=$('backendTxt');
-  dot.className='dot checking'; txt.textContent='Checking…';
-
-  fetch(API+'/health',{signal:AbortSignal.timeout(2000)})
+  if(state==='online'){
+    backendOnline=true;
+    dot.className='dot on'; txt.textContent='Engine online';
+    const msg=document.querySelector('.offline-msg');
+    if(msg)msg.remove();
+  } else if(state==='offline'){
+    backendOnline=false;
+    dot.className='dot off'; txt.textContent='Engine offline';
+    if(!document.querySelector('.offline-msg')){
+      const div=document.createElement('div');
+      div.className='offline-msg';
+      div.innerHTML='<b>Freq.Phull engine not detected</b>Open the Freq.Phull desktop app first, then reopen this panel. The extension needs the app running to download YouTube audio.'+
+        (IS_BRAVE?'<br><br><b>Using Brave?</b>If the app is already open, Brave may be blocking 127.0.0.1: check brave://settings/content/localhostAccess, and that Shields / brave://adblock has no rule blocking 127.0.0.1.':'');
+      $('p0').insertBefore(div,$('p0').firstChild);
+    }
+  }
+}
+function checkBackend(){
+  const dot=$('backendDot');
+  // Only the very first check shows "Checking…"; later ones don't flicker.
+  if(!lastServerContact && !backendOnline && !dot.className.includes('off')){
+    dot.className='dot checking'; $('backendTxt').textContent='Checking…';
+  }
+  fetch(API+'/health',{signal:AbortSignal.timeout(4000)})
     .then(r=>r.json())
-    .then(d=>{
-      backendOnline=true;
-      dot.className='dot on'; txt.textContent='Engine online';
-      // Remove offline message if present
-      const msg=document.querySelector('.offline-msg');
-      if(msg)msg.remove();
-    })
-    .catch(()=>{
-      backendOnline=false;
-      dot.className='dot off'; txt.textContent='Engine offline';
-      // Show offline notice
-      if(!document.querySelector('.offline-msg')){
-        const div=document.createElement('div');
-        div.className='offline-msg';
-        div.innerHTML='<b>Freq.Phull engine not detected</b>Open the Freq.Phull desktop app first, then reopen this panel. The extension needs the app running to download YouTube audio.';
-        $('p0').insertBefore(div,$('p0').firstChild);
-      }
+    .then(()=>{ healthFails=0; lastServerContact=Date.now(); return true; })
+    .catch(()=>{ healthFails++; return false; })
+    .then(ok=>{
+      const v=backendVerdict(ok, healthFails, Date.now()-lastServerContact);
+      if(v!=='keep') showBackendState(v);
+      // While unsure, look again soon instead of waiting 10 s.
+      setTimeout(checkBackend, (ok || v==='online') ? 10000 : 2500);
     });
-
-  // Re-check every 10s
-  setTimeout(checkBackend,10000);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -324,13 +392,13 @@ function openPlaylistPicker(){
   st('Reading playlist…','spin');
   chrome.runtime.sendMessage({type:'get-playlist-info'}, (r)=>{
     if(chrome.runtime.lastError || !r || r.error || !r.items || !r.items.length){
-      st('Could not read playlist — scroll it into view and retry','err');
+      st('Could not read the playlist. Scroll it into view and retry','err');
       return;
     }
     playlistData = r;
     st('Ready','ok');
     const box = $('pl-modal');
-    $('pl-name').textContent = (r.name || 'Playlist') + ' — ' + r.items.length + ' videos';
+    $('pl-name').textContent = (r.name || 'Playlist') + ' · ' + r.items.length + ' videos';
     $('pl-list').innerHTML = r.items.map((it, i) => `
       <label class="pl-row">
         <input type="checkbox" class="pl-cb" data-i="${i}" checked/>
@@ -395,7 +463,7 @@ function doGrab(){
         `You already grabbed this ${whenStr}.\n\n"${(existing.title||'Track').slice(0,60)}"\nFormat: ${(existing.fmt||'mp3').toUpperCase()}\n\nGrab again anyway?`
       );
       if(!ok){
-        showNotification('Already grabbed — see queue list', 'info');
+        showNotification('Already grabbed. See the queue list', 'info');
         return;
       }
       // Fall through and add as a new item
@@ -444,14 +512,14 @@ function updateQueueUI(){
   // no completed). Once anything's been added this session, it stays.
   if(queue.length === 0){
     el.innerHTML=''; el.classList.add('hide');
-    if(btn){btn.disabled=false; btn.textContent='⬇ Grab & Analyze';}
+    if(btn){btn.disabled=false; btn.textContent='Grab & Analyze';}
     return;
   }
 
   el.classList.remove('hide');
   if(btn){
     btn.disabled=false;
-    btn.textContent = pending > 0 ? '⬇ Add to Queue ('+pending+')' : '⬇ Grab & Analyze';
+    btn.textContent = pending > 0 ? 'Add to Queue ('+pending+')' : 'Grab & Analyze';
   }
 
   // Order: active items first, finished below. Within each group keep
@@ -487,18 +555,21 @@ function updateQueueUI(){
 }
 
 function renderQueueRow(q){
-  // Status icon + label
+  // Status icon + label. Line icons, not emoji: Windows drew the old
+  // hourglass and pause symbols in colour.
+  const svg = (p, filled) => '<svg width="11" height="11" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') +
+    '" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + p + '</svg>';
   const ICO = {
-    waiting: '⏸',
-    downloading: '⏳',
-    done: '✓',
-    error: '✕',
+    waiting: svg('<line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/>'),
+    downloading: svg('<line x1="12" y1="4" x2="12" y2="16"/><polyline points="6 11 12 17 18 11"/><line x1="5" y1="21" x2="19" y2="21"/>'),
+    done: svg('<polyline points="20 6 9 17 4 12"/>'),
+    error: svg('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'),
   };
   const lbl = {
     waiting: 'Waiting',
     downloading: 'Downloading… '+Math.round(q.progress||0)+'%',
     done: 'Ready',
-    error: 'Failed' + (q.error ? ' — '+q.error.slice(0,30) : ''),
+    error: 'Failed' + (q.error ? ': '+q.error.slice(0,30) : ''),
   }[q.status];
 
   // Right-side actions per status
@@ -506,7 +577,7 @@ function renderQueueRow(q){
   if(q.status === 'waiting'){
     actions = `<button class="qx" id="qi-cancel-${q.id}" title="Remove from queue">✕</button>`;
   } else if(q.status === 'done'){
-    actions = `<button class="qopen" id="qi-open-${q.id}" title="Load in player">▶</button>`;
+    actions = `<button class="qopen" id="qi-open-${q.id}" title="Load in player">${svg('<polygon points="6 4 20 12 6 20 6 4"/>', true)}</button>`;
   }
   const title = (q.title||'Track').slice(0, 40);
   const fmtPill = `<span class="qfmt">${(q.fmt||'mp3').toUpperCase()}</span>`;
@@ -573,7 +644,7 @@ async function openInPanel(q){
     lastFilePath = q.fullPath;
     lastHistoryId = q.historyId || null;
     await loadBuf(audioBuf, fN);
-    st('✓ Loaded — '+fN, 'ok');
+    st('Loaded: '+fN, 'ok');
   } catch(e){
     showNotification('Could not load: '+e.message, 'err');
     st('Error: '+e.message, 'err');
@@ -646,7 +717,7 @@ function updateGlobalProg(){
   } else {
     const avg = active.reduce((s, q) => s + (q.progress || 0), 0) / active.length;
     $('progfill').style.width = Math.round(avg) + '%';
-    $('proglbl').textContent = active.length + ' downloading — ' + Math.round(avg) + '%';
+    $('proglbl').textContent = active.length + ' downloading · ' + Math.round(avg) + '%';
   }
 }
 
@@ -679,6 +750,7 @@ function startDownload(item){
   const es=new EventSource(API+'/download?'+params);
 
   es.addEventListener('progress',e=>{
+    noteServerContact();
     const ev=JSON.parse(e.data);
     const p=ev.progress;
     // Monotonic guard: SSE can reorder around the download-to-convert
@@ -695,10 +767,12 @@ function startDownload(item){
   });
 
   es.addEventListener('status',e=>{
+    noteServerContact();
     st(JSON.parse(e.data).message,'spin');
   });
 
   es.addEventListener('done',async e=>{
+    noteServerContact();
     es.close();
     const d=JSON.parse(e.data);
 
@@ -720,7 +794,7 @@ function startDownload(item){
         });
         const amJ = await am.json();
         if(amJ.tagged && amJ.tagged.length){
-          showNotification('✓ Tagged into: '+amJ.tagged.map(t=>t.folder_name).join(', '),'info');
+          showNotification('Tagged into: '+amJ.tagged.map(t=>t.folder_name).join(', '),'info');
         }
       }catch{}
     }
@@ -737,14 +811,14 @@ function startDownload(item){
     // decode/analyze runs AFTER the current task in a setTimeout — the
     // user can queue the next track and it's already downloading before
     // the previous one finishes loading into the in-panel player.
-    showNotification('✓ Downloaded: '+(d.filename||'Track').slice(0,35),'done');
+    showNotification('Downloaded: '+(d.filename||'Track').slice(0,35),'done');
     updateQueueUI();
     if(backendOnline) loadHist();
     release();
 
     const othersBusy = activeDownloads > 0 || queue.some(q => q.status === 'waiting');
     if(othersBusy){
-      st('✓ '+ (d.filename||'Track').slice(0,30) + ' — queued for review','ok');
+      st((d.filename||'Track').slice(0,30) + ': queued for review','ok');
       return; // skip auto-load; user can Open from queue
     }
     // Auto-analyze toggle (0.2.2): when off, downloads NEVER open in the
@@ -752,12 +826,12 @@ function startDownload(item){
     // at them later" — respect it, even on a singleton download where
     // everything's idle. Open button on the row still works on demand.
     if(!autoAnalyzeAfterDownload){
-      st('✓ '+ (d.filename||'Track').slice(0,30) + ' — done','ok');
+      st((d.filename||'Track').slice(0,30) + ': done','ok');
       return;
     }
 
     $('progfill').style.width='100%';
-    $('proglbl').textContent='✓ '+d.filename;
+    $('proglbl').textContent='Done: '+d.filename;
     // Deferred so any pending Grab click handlers run before the
     // expensive decode starts.
     setTimeout(async () => {
@@ -767,7 +841,7 @@ function startDownload(item){
       const audioResp=await fetch(API+'/convert-wav?path='+encodeURIComponent(d.fullPath));
       if(!audioResp.ok) {
         const fallback=await fetch(API+'/file?path='+encodeURIComponent(d.fullPath));
-        if(!fallback.ok) throw new Error('File not found — path may contain special characters');
+        if(!fallback.ok) throw new Error('File not found. The path may contain special characters');
         const audioBuf=await fallback.arrayBuffer();
         fN=d.filename||'youtube';
         lastFilePath=d.fullPath||null;
@@ -782,10 +856,10 @@ function startDownload(item){
       }
 
       if(lastFilePath){
-        st('✓ Ready — use Export WAV to save to Downloads','ok');
+        st('Ready. Use Export WAV to save to Downloads','ok');
       }
 
-      showNotification('✓ ' + (fN||'Track').slice(0,30) + ' — ' + (cB||'?') + ' BPM · ' + (cK||'?') + ' ' + (cM||''), 'done', ()=>{
+      showNotification((fN||'Track').slice(0,30) + ' · ' + (cB||'?') + ' BPM · ' + (cK||'?') + ' ' + (cM||''), 'done', ()=>{
         document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
         document.querySelectorAll('.pane').forEach(x=>x.classList.remove('on'));
         document.querySelector('.tabs button[data-i="0"]').classList.add('on');
@@ -794,7 +868,7 @@ function startDownload(item){
 
     }catch(err){
       st('Load error: '+err.message,'err');
-      showNotification('✕ Failed: '+err.message.slice(0,40),'err');
+      showNotification('Failed: '+err.message.slice(0,40),'err');
     }
     // updateQueueUI + loadHist + release already ran above, before the
     // deferred decode started — see the patch comment further up.
@@ -811,7 +885,7 @@ function startDownload(item){
     // fades. We don't truncate ENOENT-style messages because they
     // contain the exact path the user needs to see.
     st(msg,'err');
-    showNotification('✕ '+msg.slice(0,80),'err');
+    showNotification(msg.slice(0,80),'err');
     // Stamp the item as errored — keep it in the queue so the row
     // shows the error inline and the user can see what failed.
     item.status = 'error';
@@ -927,7 +1001,7 @@ async function loadBuf(arrBuf,name){
   kcEl.classList.add('hide');
 
   // ── INSTANT PREVIEW (JS analysis) ──
-  tag.className='atag preview';tag.textContent='⏳ PREVIEW — analyzing…';tag.classList.remove('hide');
+  tag.className='atag preview';tag.textContent='PREVIEW: analyzing…';tag.classList.remove('hide');
   st('Quick preview…','spin');
 
   const[b,k]=await Promise.all([dBPM(ab),dKey(ab)]);
@@ -936,23 +1010,24 @@ async function loadBuf(arrBuf,name){
 
   if(k.confidence<0.5&&k.candidates&&k.candidates.length>1){
     kcEl.classList.remove('hide');
-    kcEl.innerHTML='<div class="kc-warn">LOW CONFIDENCE — verify before using autotune:</div>'+
+    kcEl.innerHTML='<div class="kc-warn">LOW CONFIDENCE: check before using autotune</div>'+
       k.candidates.map((c,i)=>'<span class="kc-pill'+(i===0?' kc-best':'')+'">'+c.key+' '+c.mode+' <small>'+c.camelot+'</small></span>').join('');
   }
 
   renderChords(cK,cM);renderCam(cK,cM);updPK(0);
   mBpm=cB;$('metnum').textContent=mBpm;$('metsl').value=mBpm;
-  tag.textContent='⚠ PREVIEW — results may differ from final analysis';
+  tag.textContent='PREVIEW: results may differ from the final analysis';
 
   // ── PRO ANALYSIS (Python engine via backend) ──
   if(backendOnline&&lastFilePath){
-    tag.className='atag running';tag.textContent='⏳ Running pro analysis engine…';
+    tag.className='atag running';tag.textContent='Running the pro analysis engine…';
     st('Running pro analysis…','spin');
 
     try{
       const es=new EventSource(API+'/analyze?path='+encodeURIComponent(lastFilePath));
 
       es.addEventListener('done',e=>{
+        noteServerContact();
         es.close();
         const r=JSON.parse(e.data);
 
@@ -967,7 +1042,7 @@ async function loadBuf(arrBuf,name){
         // Update key candidates from pro engine
         if(r.key_candidates&&r.key_candidates.length>1&&(r.key_confidence||0)<0.5){
           kcEl.classList.remove('hide');
-          kcEl.innerHTML='<div class="kc-warn">LOW CONFIDENCE — verify before using autotune:</div>'+
+          kcEl.innerHTML='<div class="kc-warn">LOW CONFIDENCE: check before using autotune</div>'+
             r.key_candidates.map((c,i)=>'<span class="kc-pill'+(i===0?' kc-best':'')+'">'+c.key+' '+c.mode+' <small>'+(c.camelot||'')+'</small></span>').join('');
         }else{
           kcEl.classList.add('hide');
@@ -986,8 +1061,8 @@ async function loadBuf(arrBuf,name){
 
         // Show accurate tag
         tag.className='atag accurate';
-        tag.textContent='✓ ACCURATE';
-        st(cB+' BPM — '+cK+' '+cM,'ok');
+        tag.textContent='ACCURATE';
+        st(cB+' BPM · '+cK+' '+cM,'ok');
         setTimeout(()=>$('sbar').classList.add('hide'),3000);
       });
 
@@ -1001,8 +1076,8 @@ async function loadBuf(arrBuf,name){
           }).catch(()=>{});
         }
         tag.className='atag preview';
-        tag.textContent='⚠ PREVIEW ONLY — pro engine unavailable';
-        st(cB+' BPM — '+cK+' '+cM+' (preview)','ok');
+        tag.textContent='PREVIEW ONLY: pro engine unavailable';
+        st(cB+' BPM · '+cK+' '+cM+' (preview)','ok');
         setTimeout(()=>$('sbar').classList.add('hide'),4000);
       });
 
@@ -1012,20 +1087,20 @@ async function loadBuf(arrBuf,name){
 
     }catch{
       tag.className='atag preview';
-      tag.textContent='⚠ PREVIEW ONLY — could not reach engine';
-      st(cB+' BPM — '+cK+' '+cM+' (preview)','ok');
+      tag.textContent='PREVIEW ONLY: could not reach the engine';
+      st(cB+' BPM · '+cK+' '+cM+' (preview)','ok');
       setTimeout(()=>$('sbar').classList.add('hide'),4000);
     }
   }else if(!backendOnline){
     // No backend — preview only
     tag.className='atag preview';
-    tag.textContent='⚠ PREVIEW — start desktop app for accurate results';
-    st(cB+' BPM — '+cK+' '+cM+' (preview)','ok');
+    tag.textContent='PREVIEW: start the desktop app for accurate results';
+    st(cB+' BPM · '+cK+' '+cM+' (preview)','ok');
     setTimeout(()=>$('sbar').classList.add('hide'),4000);
   }else{
     // Backend online but no file path (dropped file)
     tag.className='atag preview';
-    tag.textContent='⚠ PREVIEW — drop from YouTube grab for pro analysis';
+    tag.textContent='PREVIEW: grab it from YouTube for the pro analysis';
     setTimeout(()=>$('sbar').classList.add('hide'),4000);
   }
 
@@ -1240,6 +1315,7 @@ function loadHist(){
   // Try backend history first (shared with desktop app)
   if(backendOnline){
     fetch(API+'/history').then(r=>r.json()).then(rows=>{
+      noteServerContact();
       hist=rows||[];
       renderHist();
     }).catch(()=>{
@@ -1262,6 +1338,7 @@ function startHistLivePoll(){
     const histPaneVisible = document.getElementById('p2')?.classList.contains('on');
     if(!histPaneVisible || !backendOnline) return;
     fetch(API+'/history').then(r=>r.json()).then(rows=>{
+      noteServerContact();
       if(!Array.isArray(rows)) return;
       // Only re-render if something actually changed — compare the top
       // id and the length. Cheap dirty-check avoids needless DOM churn.
@@ -1319,7 +1396,7 @@ async function loadFromHist(h){
     $('p0').classList.add('on');
     try{
       const r=await fetch(API+'/convert-wav?path='+encodeURIComponent(h.file_path));
-      if(!r.ok) throw new Error('File not found — may have been moved');
+      if(!r.ok) throw new Error('File not found. It may have been moved');
       const wavBuf=await r.arrayBuffer();
       fN=h.title||'audio';
       lastFilePath=h.file_path;

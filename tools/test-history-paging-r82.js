@@ -49,7 +49,10 @@ check('adding a page keeps the rows already drawn (no full rewrite)', impl.inclu
 check('rows revealed by scrolling don\'t flash as new downloads', impl.includes("if (!pagingGrow) fresh.classList.add('row-pulse');"));
 const follow = app.slice(app.indexOf('function _scrollActiveRowIntoView('), app.indexOf('function _scrollActiveRowIntoView(') + 900);
 check('following the playing track pages down to it first', follow.includes('histEnsureRowRendered(id);'));
-check('select-all works on the full list, not the page', /function toggleCheckAll\(checked\) \{[\s\S]{0,300}histData\.filter/.test(app));
+// Round 84: toggleCheckAll now takes histVisibleRows() (search + folder
+// filter), which filters the full histData - still not the rendered page.
+check('select-all works on the full list, not the page',
+  /function toggleCheckAll\(checked\) \{[\s\S]{0,300}histVisibleRows\(\)/.test(app) && /function histVisibleRows\(\) \{[\s\S]{0,2000}return histData\.filter\(/.test(app));
 check('scrolling the history tab adds pages', app.includes("if (ticking || lastTab !== 'history') return;") && app.includes('histNextLimit(_histRenderLimit, _histFilteredIds.length'));
 
 console.log(fails ? '\n' + fails + ' FAILED' : '\nall passed');

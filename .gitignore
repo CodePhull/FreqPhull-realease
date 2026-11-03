@@ -49,6 +49,7 @@ sentry.config.json
 *.bak
 .cache/
 freqphull-data/
+.claude/
 
 # Binaries downloaded by Download-Binaries.bat
 yt-dlp.exe
@@ -58,3 +59,4 @@ ffprobe.exe
 # Sentry — DSN goes in sentry.config.json (gitignored, build only)
 sentry.config.json
 Full-Build-And-Publish.bat
+

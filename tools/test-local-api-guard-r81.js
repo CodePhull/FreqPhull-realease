@@ -33,24 +33,36 @@ function check(name, cond, detail) {
 const si = src.indexOf('// ─── BEGIN LOCAL API GUARD CORE ───');
 const ei = src.indexOf('// ─── END LOCAL API GUARD CORE ───');
 if (si < 0 || ei < 0) throw new Error('LOCAL API GUARD CORE markers not found in server.js');
-const sb = { String };
+// The id Chromium gives the app's bundled extension folder (unpacked ids are
+// derived from the folder path; see LOCAL API GUARD CORE). The test server's
+// bundled copy is ROOT/extension, which it trusts.
+function bundledExtId() {
+  let s = require('path').resolve(__dirname, '..', 'extension');
+  if (process.platform === 'win32' && /^[a-z]:/.test(s)) s = s[0].toUpperCase() + s.slice(1);
+  const hex = require('crypto').createHash('sha256').update(Buffer.from(s, process.platform === 'win32' ? 'utf16le' : 'utf8')).digest('hex').slice(0, 32);
+  return [...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+}
+const sb = { String, path: require('path'), crypto: require('crypto'), Buffer };
 vm.createContext(sb);
 vm.runInContext(src.slice(si, ei) + '\nthis.decide = localApiDecision;', sb);
+const MY_EXT = 'lndnophblfmidlcaghokhiiikhalckpa';   // any id; the trusted set decides
 const TOKEN = 'a'.repeat(48);
 const H = '127.0.0.1:47891';
-const dec = (headers, method, p) => sb.decide(Object.assign({ host: H }, headers), method || 'GET', p || '/history', TOKEN, 47891).allow;
+const dec = (headers, method, p) => sb.decide(Object.assign({ host: H }, headers), method || 'GET', p || '/history', TOKEN, 47891, new Set([MY_EXT])).allow;
 // What the app's file:// window sends (measured on Electron 28): no Origin, cross-site.
 const appWin = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' };
 check('app window with the token: allowed', dec(Object.assign({ 'x-freqphull-token': TOKEN }, appWin)));
 check('app <audio> with the token: allowed', dec({ 'x-freqphull-token': TOKEN, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'audio' }, 'GET', '/file'));
 check('same request without the token: refused', !dec(appWin));
 check('wrong token: refused', !dec(Object.assign({ 'x-freqphull-token': 'b'.repeat(48) }, appWin)));
-check('Chrome extension origin: allowed', dec({ origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', 'sec-fetch-site': 'cross-site' }));
+// Round 84: the extension has a fixed id (manifest "key"); only it passes.
+check('the Freq.Phull extension origin: allowed', dec({ origin: 'chrome-extension://lndnophblfmidlcaghokhiiikhalckpa', 'sec-fetch-site': 'cross-site' }));
+check('any other extension origin: refused (Round 84)', !dec({ origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', 'sec-fetch-site': 'cross-site' }));
 // Measured with an extension loaded in Electron 28: its GET / EventSource /
 // <audio> send no Origin, Sec-Fetch-Site: none (host permission).
 check('extension GET / EventSource (no Origin, Sec-Fetch-Site: none): allowed', dec({ 'sec-fetch-site': 'none', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' }));
 check('extension <audio> (no Origin, none): allowed', dec({ 'sec-fetch-site': 'none', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'audio' }, 'GET', '/file'));
-check('Firefox extension origin: allowed', dec({ origin: 'moz-extension://1b2c3d4e-0000-1111-2222-333344445555' }));
+check('Firefox extension origin: refused (the extension is Chrome-only; Round 84)', !dec({ origin: 'moz-extension://1b2c3d4e-0000-1111-2222-333344445555' }));
 check('website fetch: refused', !dec({ origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors' }, 'GET', '/file'));
 check('website form POST: refused', !dec({ origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' }, 'POST', '/history/clear'));
 check('sandboxed frame (Origin: null): refused', !dec({ origin: 'null', 'sec-fetch-site': 'cross-site' }));
@@ -105,7 +117,8 @@ function req(port, method, p, headers) {
     console.log('  skip real-server checks: node_modules not installed (run npm install)');
   } else {
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-guard-'));
-    const secret = path.join(work, 'secret.txt');
+    // A .wav since Round 84: /file serves media only (test-file-routes-r84.js).
+    const secret = path.join(work, 'secret.wav');
     fs.writeFileSync(secret, 'my private notes');
     const PORT = 47000 + Math.floor(Math.random() * 900);
     const srv = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
@@ -129,7 +142,7 @@ function req(port, method, p, headers) {
       check('website preflight for a POST -> refused, no CORS header', r.status === 403 && !r.headers['access-control-allow-origin'], String(r.status));
       r = await req(PORT, 'GET', filePath, Object.assign({ 'X-FreqPhull-Token': TOKEN }, { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'no-cors', 'Sec-Fetch-Dest': 'audio' }));
       check('app window (token) reading a file -> 200', r.status === 200 && /private notes/.test(r.body), String(r.status));
-      const ext = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+      const ext = 'chrome-extension://' + bundledExtId();
       r = await req(PORT, 'GET', '/history', { Origin: ext, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors' });
       check('extension reading history -> 200 with its own origin in the CORS header', r.status === 200 && r.headers['access-control-allow-origin'] === ext, r.status + ' ' + r.headers['access-control-allow-origin']);
       r = await req(PORT, 'OPTIONS', '/convert', { Origin: ext, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' });

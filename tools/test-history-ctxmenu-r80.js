@@ -41,7 +41,13 @@ check('parsed HISTORY_LIST_COLUMNS from server.js', columns.size >= 10, columns.
 
 // Every row.<field> read by the menu.
 const fields = [...new Set([...menu.matchAll(/\brow\.([a-z_]+)/g)].map((m) => m[1]))];
+// Round 84 follow-up: row.loose is not a column on purpose - it marks the
+// Analyzer's stand-in row for a file that is not in History
+// (_looseAnalyzeRow), and is undefined (falsy) on every real row.
+const STAND_IN_ONLY = new Set(['loose']);
+check('the stand-in marker is set by _looseAnalyzeRow', /function _looseAnalyzeRow\([^)]*\) \{\s*return p \? \{ id: 'file', loose: true,/.test(app));
 for (const f of fields) {
+  if (STAND_IN_ONLY.has(f)) continue;
   check('row.' + f + ' is a column /history sends', columns.has(f),
         columns.has(f) ? '' : 'not in HISTORY_LIST_COLUMNS - it will always be undefined');
 }

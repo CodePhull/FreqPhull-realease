@@ -1,6 +1,6 @@
 {
   "name": "freqphull",
-  "version": "0.7.43",
+  "version": "0.7.45",
   "description": "Freq.Phull",
   "main": "main.js",
   "scripts": {
@@ -78,7 +78,7 @@
       "!*.bat",
       "!release.yml.PROPOSED",
       "!**/__pycache__/**",
-      "!**/*.orig",
+      "!**/*.orig", "!.claude/**",
       "sentry.config.json"
     ],
     "asar": true,

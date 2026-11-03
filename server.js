@@ -3,6 +3,7 @@ const cors      = require('cors');
 const path      = require('path');
 const fs        = require('fs');
 const os        = require('os');
+const crypto    = require('crypto');
 const _childProcess = require('child_process');
 
 // ── Python fault reporting (Round 81) ────────────────────────────────────
@@ -280,7 +281,7 @@ async function tierBroken(tier, logLabel) {
       .filter(([, m]) => !m.ok)
       .map(([name, m]) => name + ' (' + String(m.error || 'failed to import').slice(0, 120) + ')');
     slog((logLabel || tier) + ' request rejected: ' + tier +
-         ' tier is installed but broken — ' + broken.join('; '));
+         ' tier is installed but broken: ' + broken.join('; '));
     return {
       error: 'The ' + (TIER_LABELS[tier] || tier + ' engine') + ' is installed but not working',
       hint: 'Open Settings → AI Engines and click Repair. This usually means an antivirus '
@@ -700,15 +701,45 @@ const app = express();
 // saves it to the user's own Downloads and the page that caused it gets
 // nothing back.
 // ─── BEGIN LOCAL API GUARD CORE ───
-const EXTENSION_ORIGIN_RE = /^(chrome|moz|safari-web)-extension:\/\/[a-z0-9-]+$/i;
-// h: request headers (Node lowercases the names).
-function localApiDecision(h, method, reqPath, expectedToken, port) {
+// Round 84: only the user's own Freq.Phull extension. Before, any extension
+// id passed, so any other extension with access to 127.0.0.1 could start
+// downloads, moves or deletes.
+// An unpacked extension's id is derived from the folder it was loaded from
+// (sha256 of the path; on Windows the UTF-16 path with the drive letter
+// upper-cased, the rest case-sensitive) - measured: this formula matched
+// Chromium's id for 6/6 folders and spellings in Electron. So the app trusts
+// the ids of the folders it knows (where it set the extension up, and its
+// own bundled copy) and ids the user approved in the app window. Existing
+// installs keep their id: updating stays "restart the browser".
+// A fixed manifest "key" was tried first and rejected: it changes the id of
+// every copy already installed, and Chrome then needs a remove + re-load.
+// Firefox/Safari ids are random per install and the extension is Chrome-only
+// (side panel), so they are not accepted.
+const EXT_ORIGIN_SHAPE_RE = /^chrome-extension:\/\/([a-p]{32})$/;
+function extensionIdOfOrigin(origin) {
+  const m = EXT_ORIGIN_SHAPE_RE.exec(String(origin || ''));
+  return m ? m[1] : null;
+}
+function extensionIdForPath(p, platform) {
+  let s = String(p || '');
+  if (!s) return null;
+  if (platform === 'win32') {
+    s = path.win32.resolve(s);
+    if (/^[a-z]:/.test(s)) s = s[0].toUpperCase() + s.slice(1);
+  }
+  const hex = crypto.createHash('sha256').update(Buffer.from(s, platform === 'win32' ? 'utf16le' : 'utf8')).digest('hex').slice(0, 32);
+  return [...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+}
+// h: request headers (Node lowercases the names). trustedExtIds: a Set.
+function localApiDecision(h, method, reqPath, expectedToken, port, trustedExtIds) {
   const host = String(h.host || '').toLowerCase();
   if (host !== '127.0.0.1:' + port && host !== 'localhost:' + port) return { allow: false, reason: 'host ' + host };
   if (expectedToken && h['x-freqphull-token'] === expectedToken) return { allow: true, reason: 'app' };
   const origin = h.origin;
   if (origin) {
-    return EXTENSION_ORIGIN_RE.test(origin) ? { allow: true, reason: 'extension' } : { allow: false, reason: 'origin ' + origin };
+    const id = extensionIdOfOrigin(origin);
+    if (id && trustedExtIds && trustedExtIds.has(id)) return { allow: true, reason: 'extension' };
+    return id ? { allow: false, reason: 'extension ' + id, extId: id } : { allow: false, reason: 'origin ' + origin };
   }
   const site = h['sec-fetch-site'];
   if (site === 'cross-site' || site === 'same-site') {
@@ -722,16 +753,49 @@ function localApiDecision(h, method, reqPath, expectedToken, port) {
 const LOCAL_API_TOKEN = process.env.FREQPHULL_API_TOKEN || '';
 if (!LOCAL_API_TOKEN) slog('local-api: no app token set (running outside the app) - only the extension and local tools can connect');
 let _blockedLogged = 0;
+
+// Trusted extension ids: the folders the app knows (as stored, and as the
+// disk spells them - the id is case-sensitive) plus ids the user approved.
+let _trustedExtIds = null, _trustedExtIdsAt = 0;
+function trustedExtensionIds() {
+  if (_trustedExtIds && Date.now() - _trustedExtIdsAt < 30000) return _trustedExtIds;
+  const ids = new Set();
+  const add = (p) => {
+    if (!p) return;
+    ids.add(extensionIdForPath(p, process.platform));
+    try { ids.add(extensionIdForPath(fs.realpathSync.native(p), process.platform)); } catch {}
+  };
+  try { add(readExtInstallPath()); } catch {}
+  try { add(bundledExtensionDir()); } catch {}
+  for (const id of readApprovedExtIds()) ids.add(id);
+  ids.delete(null);
+  _trustedExtIds = ids; _trustedExtIdsAt = Date.now();
+  return ids;
+}
+function isTrustedExtensionOrigin(origin) {
+  const id = extensionIdOfOrigin(origin);
+  return !!id && trustedExtensionIds().has(id);
+}
+// Ids refused this run: only these can be approved, and each is announced once.
+const _refusedExtIds = new Set();
+
 app.use((req, res, next) => {
-  const d = localApiDecision(req.headers, req.method, req.path, LOCAL_API_TOKEN, PORT);
+  const d = localApiDecision(req.headers, req.method, req.path, LOCAL_API_TOKEN, PORT, trustedExtensionIds());
+  res.locals.apiCaller = d.reason;   // 'app' | 'extension' | 'local' | 'file download'
   if (d.allow) return next();
   // Logged, not reported: any website could trigger these on purpose.
   if (_blockedLogged < 50) { _blockedLogged++; slog('local-api: blocked ' + req.method + ' ' + req.path + ' (' + d.reason + ')'); }
+  // An extension the app doesn't know yet - most likely Freq.Phull loaded
+  // from another folder. The app window asks the user, once per id per run.
+  if (d.extId && !_refusedExtIds.has(d.extId) && _refusedExtIds.size < 20) {
+    _refusedExtIds.add(d.extId);
+    try { broadcastEvent('extension-refused', { id: d.extId }); } catch {}
+  }
   res.status(403).json({ error: 'Forbidden' });
 });
 // CORS headers only for the extension. The app's windows don't need them
 // (webSecurity is off there), and nobody else may read responses.
-app.use(cors({ origin: (origin, cb) => cb(null, !!origin && EXTENSION_ORIGIN_RE.test(origin)) }));
+app.use(cors({ origin: (origin, cb) => cb(null, !!origin && isTrustedExtensionOrigin(origin)) }));
 app.use(express.json());
 
 // ── Error reporting hook (Round 81) ──────────────────────────────────────
@@ -788,10 +852,20 @@ function errorFromBody(body) {
 function isCancelMessage(msg) {
   return /\bcancel(l)?ed\b|aborted by (the )?(user|client)/i.test(String(msg || ''));
 }
+// Round 84 ("Remove the already downloaded error from sentry because this
+// from every user is gonna be a whole lot"): the duplicate guards in
+// /download answer with an error event on purpose. They are the app doing
+// its job, not a fault, and every user hits them - never reported, from the
+// server or from the app window / extension showing them.
+// Also (Sentry ELECTRON-M): a file given to the converter that has no audio
+// in it - the user's file, not a fault.
+function isExpectedOutcome(msg) {
+  return /^Already downloaded on\b|^This track is already downloading\b|^That track just finished downloading\b|^This file has no audio track\b/i.test(String(msg || '').trim());
+}
 // ─── END ERROR REPORT CORE ───
 
 function reportRouteError(req, res, kind, message, extra) {
-  if (res.locals.sentryReported || isCancelMessage(message)) return;
+  if (res.locals.sentryReported || isCancelMessage(message) || isExpectedOutcome(message)) return;
   const route = errorRouteKey(req.method, req.route ? (req.baseUrl || '') + req.route.path : req.path);
   const source = /^chrome-extension:/i.test(req.headers.origin || '') ? 'extension' : 'app';
   // Category per route: the 10-an-hour cap is per category, so one noisy
@@ -2020,7 +2094,7 @@ app.get('/events', (req, res) => {
     'Connection': 'keep-alive',
     // Only the extension gets a CORS header (see LOCAL API GUARD); the
     // app's windows don't need one.
-    ...(EXTENSION_ORIGIN_RE.test(req.headers.origin || '') ? { 'Access-Control-Allow-Origin': req.headers.origin, 'Vary': 'Origin' } : {}),
+    ...(isTrustedExtensionOrigin(req.headers.origin) ? { 'Access-Control-Allow-Origin': req.headers.origin, 'Vary': 'Origin' } : {}),
   });
   // Initial comment to open the stream + flush headers immediately
   res.write(': connected\n\n');
@@ -2249,7 +2323,7 @@ function classifyYtdlpError(stderr, code) {
     hint = 'You\'d need a VPN to access this video.';
   } else if (/age[- ]restrict|confirm your age/i.test(errLower)) {
     msg = 'This video is age-restricted.';
-    hint = 'Sign-in cookies would be needed to bypass — Freq.Phull doesn\'t support that yet.';
+    hint = 'Sign-in cookies would be needed to get past this, and Freq.Phull doesn\'t support that yet.';
   } else {
     msg = s.trim() || ('yt-dlp failed' + (code !== undefined && code !== null ? ' with code ' + code : ''));
     hint = null;
@@ -2427,7 +2501,7 @@ app.get('/download', async (req, res) => {
   // playlists into per-video queue items via /info; a playlist URL
   // reaching this endpoint is a bug or an old client.
   if (/[?&]list=/.test(url) && !/[?&]v=/.test(url) && !/youtu\.be\//.test(url)) {
-    return res.status(400).json({ error: 'Playlist URLs must be expanded first — paste it in the Download tab to queue every track.', code: 'playlist_url' });
+    return res.status(400).json({ error: 'Playlist URLs must be expanded first. Paste it in the Download tab to queue every track.', code: 'playlist_url' });
   }
   if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
@@ -2507,7 +2581,7 @@ app.get('/download', async (req, res) => {
       slog('download: refusing, already in history since ' + prior.created_at + ' (persistent guard): ' + _vid + ' fmt=' + fmt + ' at=' + prior.file_path);
       const when = String(prior.created_at || '').split(' ')[0] || 'earlier';
       sse('error', {
-        message: 'Already downloaded on ' + when + ' — ' + prior.file_path,
+        message: 'Already downloaded on ' + when + ': ' + prior.file_path,
         code: 'duplicate_history',
         existingPath: prior.file_path,
         downloadedAt: prior.created_at,
@@ -2518,6 +2592,29 @@ app.get('/download', async (req, res) => {
   slog('download: proceeding (passed all duplicate guards): ' + _vid + ' fmt=' + fmt);
   _activeDownloads.set(dlKey, Date.now());
   let _dlChild = null, _dlReleased = false;
+  // Round 84 (Sentry ELECTRON-H / -J): the extension panel runs 2 downloads
+  // at once; closing the side panel dropped both streams in the same ms.
+  // The abort below then deleted a file yt-dlp had ALREADY finished (H:
+  // "Could not move file into output folder: ENOENT"), and the killed
+  // yt-dlp's complaint about its vanished folder was reported as a failure
+  // (J: "unable to open for writing"). Now: once yt-dlp has finished, the
+  // download is saved even if nobody is listening (_dlFinishing), and what
+  // yt-dlp says after OUR abort is logged, not reported or retried
+  // (_dlAborted).
+  let _dlFinishing = false, _dlAborted = false;
+  // ─── BEGIN DOWNLOAD DISCONNECT CORE ───
+  // What a client leaving means for this download.
+  function onDownloadClientGone(released, finishing) {
+    if (released) return 'nothing';        // already done, failed or cancelled
+    if (finishing) return 'keep';          // yt-dlp finished: save it anyway
+    return 'abort';                        // still downloading: stop it
+  }
+  // What yt-dlp's exit means, given whether we killed it ourselves.
+  function onYtdlpExit(aborted, code) {
+    if (aborted) return 'cancelled';       // our own abort: log only
+    return code === 0 ? 'finish' : 'failed';
+  }
+  // ─── END DOWNLOAD DISCONNECT CORE ───
   const releaseDownload = (completed) => {
     if (_dlReleased) return;
     _dlReleased = true;
@@ -2528,12 +2625,17 @@ app.get('/download', async (req, res) => {
   // the stream - stop the work rather than leaving yt-dlp running for a
   // listener that no longer exists.
   req.on('close', () => {
-    if (!_dlReleased) {
-      slog('download: client disconnected, aborting ' + _vid);
-      try { if (_dlChild) _dlChild.kill(); } catch {}
-      try { cleanupStaging(); } catch {}
-      releaseDownload(false);
+    const act = onDownloadClientGone(_dlReleased, _dlFinishing);
+    if (act === 'nothing') return;
+    if (act === 'keep') {
+      slog('download: client disconnected after yt-dlp finished - saving ' + _vid + ' anyway');
+      return;
     }
+    slog('download: client disconnected, aborting ' + _vid);
+    _dlAborted = true;
+    try { if (_dlChild) _dlChild.kill(); } catch {}
+    try { cleanupStaging(); } catch {}
+    releaseDownload(false);
   });
 
   // Sweep stale staging dirs from crashed/killed runs (older than 1h).
@@ -2658,7 +2760,15 @@ app.get('/download', async (req, res) => {
   p.stderr.on('data', d => { stderr += d; slog('yt-dlp stderr: ' + d.toString().trim()); });
   p.on('close', async code => {
     slog('yt-dlp exit code: ' + code);
-    if (code !== 0) {
+    // We killed it because the client left: whatever it says now is the
+    // result of our own abort - not a failure to report, nothing to retry.
+    const outcome = onYtdlpExit(_dlAborted, code);
+    if (outcome === 'cancelled') {
+      slog('download: ' + _vid + ' was cancelled (client left)' + (stderr.trim() ? ' - yt-dlp after the kill: ' + stderr.trim().slice(-200) : ''));
+      return res.end();
+    }
+    if (outcome === 'finish') _dlFinishing = true;   // the file exists; from here a disconnect must not lose it
+    if (outcome === 'failed') {
       // classify the failure and decide whether to retry (Round 56:
       // shares classifyYtdlpError() with /info instead of keeping a
       // second, driftable copy of the same regex set here).
@@ -2782,7 +2892,7 @@ app.get('/download', async (req, res) => {
       historyId = dbRun(`INSERT INTO history (title,channel,youtube_url,file_path,format,duration,thumbnail,buy_url,producer_links) VALUES (?,?,?,?,?,?,?,?,?)`,
         [meta.title||filename, meta.channel||meta.uploader||'', url, fullPath, fmt, meta.duration||null, meta.thumbnail||'',
          pl ? (pl.buy || '') : null,
-         pl ? JSON.stringify({ v: PRODUCER_LINKS_VERSION, socials: pl.socials, email: pl.email }) : null]);
+         pl ? JSON.stringify({ v: PRODUCER_LINKS_VERSION, socials: pl.socials, email: pl.email, statedKey: findStatedKey(meta.title, meta.description) }) : null]);
       slog('Saved to history, id=' + historyId);
       // Kick off a background fingerprint job. Doesn't block the download
       // response - the fingerprint is a nice-to-have used only by the
@@ -2823,7 +2933,7 @@ app.get('/download', async (req, res) => {
       // binaries on each launch. Mention both so the message is useful
       // regardless of which case the user is actually in.
       userMsg = 'yt-dlp.exe could not be found. Most likely causes:\n' +
-                '• Windows Temp was cleared (e.g. CCleaner, Storage Sense, or "del Temp"). Portable builds re-extract on launch — close Freq.Phull completely (check Task Manager) and reopen.\n' +
+                '• Windows Temp was cleared (e.g. CCleaner, Storage Sense, or "del Temp"). Portable builds re-extract on launch, so close Freq.Phull completely (check Task Manager) and reopen.\n' +
                 '• Windows Defender / antivirus quarantined the bundled binary. Add the Freq.Phull install folder to your antivirus exclusions and restart.\n' +
                 '• Installing the NSIS version (not portable) puts binaries in C:\\Program Files where Temp-cleaners cannot touch them.';
     }
@@ -3070,7 +3180,8 @@ const HANDLE_URLS = {
 };
 // Bump when findProducerLinks finds more: tracks looked up by an older
 // version are looked up again once.
-const PRODUCER_LINKS_VERSION = 2;
+// v3: also the key the producer states (statedKey).
+const PRODUCER_LINKS_VERSION = 3;
 function findProducerLinks(description, channel) {
   const text = String(description || '');
   const buy = findBuyLink(text, channel);
@@ -3131,6 +3242,43 @@ function findProducerLinks(description, channel) {
   const em = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
   return { buy: buy ? buy.url : null, socials, email: em ? em[0] : null };
 }
+
+// The key the producer states in the title or description ("KEY: F# min",
+// "Key - Cm", "Scale: A minor", "Tonalité : Ré mineur"), or null. Same rule
+// as the 653-beat key test set: a "key"/"scale" label is required (a bare
+// "[107BPM Cm]" can be this app's own tag, not the producer's), and if the
+// text states two different keys, none is trusted. The key must end there:
+// "Key Glock type beat" is a rapper, not G major.
+const SOLFEGE_NOTES = { do: 'C', re: 'D', 'ré': 'D', mi: 'E', fa: 'F', sol: 'G', la: 'A', si: 'B' };
+const STATED_KEY_RE = /(?:^|[^\p{L}\p{N}])(?:key|scale|tonalit[eé]|tonalidad|gamme)\s*(?:of|is|in|en|de)?\s*([:\-–—=|])?\s*(do|r[eé]|mi|fa|sol|la|si|[A-G])\s*(#|♯|b|♭|sharp|flat|di[eè]se|b[eé]mol)?\s*(?:-\s*)?(minor|min|moll|mineur|major|maj|dur|majeur|m)?(?![\p{L}\p{N}#♯♭])/giu;
+function findStatedKey(title, description) {
+  const found = [];
+  const all = String((title || '') + '\n' + (description || ''));
+  for (const m of all.matchAll(STATED_KEY_RE)) {
+    const [, sep, raw, accRaw, qRaw] = m;
+    // A bare note followed by another word is prose ("Key: a great vibe",
+    // "Key F BPM" is lost too - precision over recall).
+    if (!accRaw && !qRaw && /^[ \t]*\p{L}/u.test(all.slice(m.index + m[0].length))) continue;
+    const sol = SOLFEGE_NOTES[raw.toLowerCase()];
+    // A lower-case note ("key: a minor", "Key: c") or solfège ("Ré mineur")
+    // needs a quality or an accidental, or a ':' / '-' after the label;
+    // otherwise it is prose ("the key is do what you love").
+    if (!/^[A-G]$/.test(raw) && !accRaw && !qRaw && !(sep && !sol)) continue;
+    if (sol && !accRaw && !qRaw) continue;
+    let note = sol || raw.toUpperCase();
+    const acc = (accRaw || '').toLowerCase();
+    if (/^(#|♯|sharp|di[eè]se)$/.test(acc)) note += '#';
+    else if (/^(b|♭|flat|b[eé]mol)$/.test(acc)) note += 'b';
+    const q = (qRaw || '').toLowerCase();
+    const mode = /^(m|min|minor|moll|mineur)$/.test(q) ? 'minor' : 'major';   // "Key: A" = A major by convention
+    found.push({ note, mode, text: m[0].replace(/^[^\p{L}\p{N}]/u, '').trim().slice(0, 40) });
+  }
+  if (!found.length) return null;
+  const PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  const pc = (n) => (PC[n[0]] + (n[1] === '#' ? 1 : n[1] === 'b' ? 11 : 0)) % 12;
+  const same = found.every((k) => pc(k.note) === pc(found[0].note) && k.mode === found[0].mode);
+  return same ? found[0] : null;
+}
 // ─── END BUY LINK CORE ───
 
 // The producer behind one track: purchase link, social links, contact.
@@ -3144,6 +3292,8 @@ app.get('/history/:id/producer', async (req, res) => {
     title: row.title || '', channel: row.channel || '', youtubeUrl: row.youtube_url || null,
     buy: buy || null, buyHost: buy ? hostOf(buy) : null,
     socials: (links && links.socials) || [], email: (links && links.email) || null, cached,
+    // The producer's key; from the title alone when the description was never read.
+    statedKey: (links && links.statedKey) || findStatedKey(row.title, '') || null,
   });
   let links = null;
   if (row.producer_links !== null && row.producer_links !== undefined) {
@@ -3157,7 +3307,7 @@ app.get('/history/:id/producer', async (req, res) => {
     const meta = JSON.parse(await run(bin('yt-dlp'), ['--dump-json', '--no-playlist', '--no-warnings', '--skip-download', row.youtube_url], 60000));
     const pl = findProducerLinks(meta.description || '', meta.channel || meta.uploader || row.channel);
     dbRun('UPDATE history SET buy_url=?, producer_links=? WHERE id=?',
-      [pl.buy || '', JSON.stringify({ v: PRODUCER_LINKS_VERSION, socials: pl.socials, email: pl.email }), id]);
+      [pl.buy || '', JSON.stringify({ v: PRODUCER_LINKS_VERSION, socials: pl.socials, email: pl.email, statedKey: findStatedKey(meta.title || row.title, meta.description) }), id]);
     if (!row.channel && (meta.channel || meta.uploader)) {
       dbRun('UPDATE history SET channel=? WHERE id=?', [meta.channel || meta.uploader, id]);
       row.channel = meta.channel || meta.uploader;
@@ -3569,10 +3719,9 @@ app.post('/history/:id/move', (req, res) => {
   } catch (e) {
     // renameSync fails across drives - fall back to copy+delete
     try {
-      fs.copyFileSync(oldPath, newPath);
-      fs.unlinkSync(oldPath);
+      copyThenDeleteVerified(oldPath, newPath);
       dbRun('UPDATE history SET file_path=? WHERE id=?', [newPath, id]);
-      slog('Moved (copy): ' + oldPath + ' → ' + newPath);
+      slog('Moved (copy, verified): ' + oldPath + ' → ' + newPath);
       res.json({ ok: true, status: 'moved', newPath });
     } catch (e2) {
       slog('Move failed: ' + e2.message);
@@ -3601,8 +3750,7 @@ app.post('/history/bulk-move', (req, res) => {
       moved++;
     } catch {
       try {
-        fs.copyFileSync(oldPath, newPath);
-        fs.unlinkSync(oldPath);
+        copyThenDeleteVerified(oldPath, newPath);
         dbRun('UPDATE history SET file_path=? WHERE id=?', [newPath, id]);
         moved++;
       } catch (e2) { errors.push(path.basename(oldPath) + ': ' + e2.message); }
@@ -4323,7 +4471,7 @@ app.get('/stockpile/auto-organize-suggestions', (req, res) => {
       FROM stockpile_folders
     `);
     if (!folders.length) {
-      return res.json({ suggestions: [], folders_count: 0, reason: 'No folders yet — create at least one folder first' });
+      return res.json({ suggestions: [], folders_count: 0, reason: 'No folders yet. Create a folder first' });
     }
 
     // Untagged tracks with their mood data + BPM/key for scoring.
@@ -4508,6 +4656,58 @@ function uniqueDestPath(destDir, originalBase) {
   return null;
 }
 
+// Round 84 (Sentry ELECTRON-B/C, "This file could not be decoded"): 21 WAVs
+// in the developer's Stockpile were entirely zeros. All 21 were moved C: -> D:
+// in one batch on 2026-05-25 00:44:12-34; 22 s later the next moves failed
+// with ENOSPC - D: was full. Windows had accepted those 21 copies into its
+// write cache, copyFileSync returned, the app deleted the originals, and the
+// data never reached the disk: right size, all zeros, originals gone.
+// Every copy-then-delete now goes through this: room is checked first, the
+// copy is forced to disk (fsync - a delayed write failure surfaces here),
+// and the copy is compared with the original. Only then is the original
+// deleted; on any failure the original stays and the copy is removed.
+// ─── BEGIN SAFE MOVE CORE ───
+const SAFE_MOVE_MARGIN = 64 * 1024 * 1024;
+const SAFE_MOVE_PROBE = 64 * 1024;
+function copyThenDeleteVerified(src, dest, fsMod, pathMod) {
+  const f = fsMod || fs, p = pathMod || path;
+  const size = f.statSync(src).size;
+  if (typeof f.statfsSync === 'function') {
+    let free = null;
+    try { const s = f.statfsSync(p.dirname(dest)); free = Number(s.bavail) * Number(s.bsize); } catch {}
+    if (free != null && free < size + SAFE_MOVE_MARGIN) {
+      const err = new Error('Not enough free space on ' + p.parse(dest).root + ' (' + Math.round(free / 1048576) + ' MB free, ' +
+        Math.round((size + SAFE_MOVE_MARGIN) / 1048576) + ' MB needed) - the file was not moved');
+      err.code = 'ENOSPC';
+      throw err;
+    }
+  }
+  try {
+    f.copyFileSync(src, dest);
+    let fd;
+    try { fd = f.openSync(dest, 'r+'); f.fsyncSync(fd); } finally { if (fd !== undefined) f.closeSync(fd); }
+    const dsize = f.statSync(dest).size;
+    if (dsize !== size) throw new Error('copy is ' + dsize + ' bytes, original ' + size);
+    const same = (pos) => {
+      const n = Math.min(SAFE_MOVE_PROBE, Math.max(0, size - pos));
+      if (!n) return true;
+      const a = Buffer.alloc(n), b = Buffer.alloc(n);
+      let fa, fb;
+      try { fa = f.openSync(src, 'r'); fb = f.openSync(dest, 'r'); f.readSync(fa, a, 0, n, pos); f.readSync(fb, b, 0, n, pos); }
+      finally { if (fa !== undefined) f.closeSync(fa); if (fb !== undefined) f.closeSync(fb); }
+      return a.equals(b);
+    };
+    if (!same(0) || !same(Math.max(0, size - SAFE_MOVE_PROBE))) throw new Error('copy does not match the original');
+  } catch (e) {
+    try { f.unlinkSync(dest); } catch {}
+    const err = new Error('Copy to ' + p.dirname(dest) + ' failed, the original was kept: ' + e.message);
+    err.code = e.code || 'ECOPYVERIFY';
+    throw err;
+  }
+  f.unlinkSync(src);
+}
+// ─── END SAFE MOVE CORE ───
+
 // Move a file across drives if needed. fs.renameSync fails with EXDEV on
 // cross-drive moves on Windows - we fall back to copy+unlink in that case.
 // Returns the actual destination path (after collision suffixing) or
@@ -4524,9 +4724,8 @@ function moveFileSafely(srcPath, destDir) {
   try {
     fs.renameSync(srcPath, dest);
   } catch (e) {
-    // EXDEV (cross-drive) or other failures - copy then delete original
-    fs.copyFileSync(srcPath, dest);
-    try { fs.unlinkSync(srcPath); } catch {}
+    // EXDEV (cross-drive) or other failures - verified copy, then delete original
+    copyThenDeleteVerified(srcPath, dest);
   }
   return dest;
 }
@@ -4947,7 +5146,41 @@ function writeExtInstallPath(dest) {
     cur.extension_path = dest;
     fs.writeFileSync(p, JSON.stringify(cur, null, 2));
   } catch (e) { slog('could not remember extension path: ' + e.message); }
+  _trustedExtIds = null;   // the new folder's id is trusted from now on
 }
+
+// Extension ids the user approved in the app window (a copy loaded from a
+// folder the app doesn't know). Kept next to extension_path.
+function readApprovedExtIds() {
+  try {
+    const p = path.join(os.homedir(), 'AppData', 'Roaming', 'freqphull', 'settings.json');
+    if (!fs.existsSync(p)) return [];
+    const v = JSON.parse(readUtf8(p)).extension_ids_approved;
+    return Array.isArray(v) ? v.filter((x) => /^[a-p]{32}$/.test(x)).slice(0, 20) : [];
+  } catch { return []; }
+}
+function approveExtId(id) {
+  const dir = path.join(os.homedir(), 'AppData', 'Roaming', 'freqphull');
+  const p = path.join(dir, 'settings.json');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  let cur = {};
+  try { if (fs.existsSync(p)) cur = JSON.parse(readUtf8(p)); } catch {}
+  const list = Array.isArray(cur.extension_ids_approved) ? cur.extension_ids_approved : [];
+  if (!list.includes(id)) list.push(id);
+  cur.extension_ids_approved = list.slice(-20);
+  fs.writeFileSync(p, JSON.stringify(cur, null, 2));
+  _trustedExtIds = null;
+}
+// Only the app window may approve, and only an id that was just refused -
+// so neither a website nor another extension can approve itself.
+app.post('/extension/approve', (req, res) => {
+  const id = String((req.body && req.body.id) || '');
+  if (res.locals.apiCaller !== 'app') return res.status(403).json({ error: 'Only the app can approve an extension' });
+  if (!_refusedExtIds.has(id)) return res.status(400).json({ error: 'No extension with that id has tried to connect' });
+  try { approveExtId(id); } catch (e) { return res.status(500).json({ error: e.message }); }
+  slog('extension approved by the user: ' + id);
+  res.json({ ok: true });
+});
 
 // ─── BEGIN EXT VERSION CORE ───
 // true when dotted version a is newer than b ("4.10.0" > "4.9.2").
@@ -5192,6 +5425,9 @@ app.post('/report-problem', (req, res) => {
 app.post('/client-error', (req, res) => {
   try {
     const b = req.body || {};
+    // A message the app showed for an expected outcome (duplicate download)
+    // is not a fault. Crashes are always reported.
+    if ((b.kind === 'notice' || b.kind === 'ext-notice') && isExpectedOutcome(b.message)) return res.json({ ok: true, skipped: true });
     const err = new Error(String(b.message || 'renderer error').slice(0, 300));
     if (b.stack) err.stack = String(b.stack).slice(0, 4000);
     // Replay the window's own trail so the report reads in order.
@@ -5592,7 +5828,7 @@ app.post('/sentry-test', (_, res) => {
         ok: !!flushed,
         event_id: eventId,
         flushed: !!flushed,
-        warning: flushed ? null : 'Flush timed out — event was queued but delivery is unconfirmed. Check network/firewall.',
+        warning: flushed ? null : 'Flush timed out. The event was queued but delivery is unconfirmed. Check network/firewall.',
       });
     }).catch((e) => {
       res.json({ ok: false, error: 'flush failed: ' + e.message });
@@ -6074,8 +6310,7 @@ app.post('/stockpile/tracks/:historyId/commit', (req, res) => {
     try {
       fs.renameSync(track.file_path, destPath);
     } catch {
-      fs.copyFileSync(track.file_path, destPath);
-      try { fs.unlinkSync(track.file_path); } catch {}
+      copyThenDeleteVerified(track.file_path, destPath);
     }
     dbRun('UPDATE history SET file_path=?, stockpile_committed=1 WHERE id=?', [destPath, historyId]);
     saveDB();
@@ -7319,7 +7554,7 @@ app.get('/analyze', async (req, res) => {
   const scriptSrc = getResourcePath('analyze.py');
   if (!scriptSrc) {
     slog('analyze.py not found anywhere');
-    return res.status(500).json({ error: 'analyze.py not found in app bundle — rebuild required' });
+    return res.status(500).json({ error: 'analyze.py not found in the app bundle. Rebuild required' });
   }
   const scriptTmp = path.join(os.tmpdir(), 'freqphull_analyze.py');
   try {
@@ -7396,7 +7631,7 @@ app.get('/analyze', async (req, res) => {
                 'Add the Freq.Phull install folder to your antivirus exclusions and restart the app, ' +
                 'or install ffmpeg system-wide.';
     } else if (/Invalid data found when processing input/i.test(errText)) {
-      userMsg = 'This file could not be decoded — it may be corrupt or ' +
+      userMsg = 'This file could not be decoded. It may be corrupt or ' +
                 'incomplete despite its extension. Try re-downloading it, ' +
                 'or open it in another player to confirm it still works.';
     } else {
@@ -7551,7 +7786,7 @@ app.post('/convert-wav-upload', upload.single('audio'), async (req, res) => {
     let userMsg = e.message;
     if (SPAWN_ENOENT_RE.test(e.message || '')) {
       userMsg = 'ffmpeg.exe is missing or blocked. ' +
-                'Antivirus may have quarantined it — add Freq.Phull to exclusions and restart.';
+                'Antivirus may have quarantined it. Add Freq.Phull to exclusions and restart.';
     }
     res.status(500).json({ error: userMsg });
   }
@@ -7699,6 +7934,21 @@ function convertOutputName(inputPath, format, pathMod) {
   return p.basename(inputPath, p.extname(inputPath)) + f.ext;
 }
 
+// The message for a failed ffmpeg run, from the END of its stderr.
+// Sentry ELECTRON-M (0.7.43): a file with no audio stream (a silent video,
+// a picture) failed with "Error parsing options for output file ... ·
+// Error opening output files: Invalid argument". The reason ("Stream map
+// '0:a:0' matches no streams" / "Failed to set value '0:a:0' for option
+// 'map'") is printed BEFORE those two lines, so the old check on the last
+// two lines never saw it and the user got ffmpeg's internals. Measured with
+// the bundled ffmpeg: both converter modes, a silent MP4 and a PNG.
+function ffmpegFailureMessage(errTail, code) {
+  const text = String(errTail || '');
+  if (/matches no streams|Failed to set value '\d+:a(?::\d+)?\??' for option 'map'/i.test(text)) return 'This file has no audio track.';
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.slice(-2).join(' · ').slice(0, 240) || ('ffmpeg exited with code ' + code);
+}
+
 // ffmpeg prints "Duration: 00:03:05.26" once and "time=00:01:02.50" as it
 // goes. Returns seconds or null.
 function parseFfmpegClock(s) {
@@ -7820,12 +8070,11 @@ app.post('/convert', async (req, res) => {
           current = null;
           if (cancelled) return reject(new Error('cancelled'));
           if (code === 0) return resolve();
-          const lines = errTail.split('\n').map(l => l.trim()).filter(Boolean);
-          reject(new Error(lines.slice(-2).join(' · ').slice(0, 240) || ('ffmpeg exited with code ' + code)));
+          reject(new Error(ffmpegFailureMessage(errTail, code)));
         });
       });
       try { fs.renameSync(tmpOut, dest); }
-      catch { fs.copyFileSync(tmpOut, dest); try { fs.unlinkSync(tmpOut); } catch {} }
+      catch { copyThenDeleteVerified(tmpOut, dest); }
       tmpOut = null;
       ok++;
       send({ type: 'done', i, output: dest });
@@ -7902,14 +8151,14 @@ app.get('/convert-wav', async (req, res) => {
     let userMsg;
     if (SPAWN_ENOENT_RE.test(errText)) {
       userMsg = 'ffmpeg.exe could not be found. Most likely causes:\n' +
-                '• Windows Temp was cleared (CCleaner, Storage Sense, "del Temp"). Portable builds re-extract on launch — close Freq.Phull completely (check Task Manager) and reopen.\n' +
+                '• Windows Temp was cleared (CCleaner, Storage Sense, "del Temp"). Portable builds re-extract on launch, so close Freq.Phull completely (check Task Manager) and reopen.\n' +
                 '• Windows Defender / antivirus quarantined the bundled binary. Add the install folder to exclusions and restart.\n' +
                 '• Last resort: install ffmpeg system-wide and restart the app.';
     } else if (/Invalid data found when processing input/i.test(errText)) {
       // The file opened but ffmpeg couldn't decode it. The .wav extension
       // is misleading - the file is corrupt, truncated, or not actually
       // the format its extension claims.
-      userMsg = 'This file could not be decoded — it may be corrupt or ' +
+      userMsg = 'This file could not be decoded. It may be corrupt or ' +
                 'incomplete despite its extension. Try re-downloading it, ' +
                 'or open it in another player to confirm it still works.';
     } else {
@@ -7922,9 +8171,43 @@ app.get('/convert-wav', async (req, res) => {
   }
 });
 
+// ── File route safety (Round 84) ──────────────────────────────────────────
+// GET /file served ANY file on the disk to anyone the local API guard lets
+// in - and the guard lets in every browser extension (their ids can't be
+// known in advance), so any other extension the user installed could read
+// documents, browser profiles or keys. Everything the app and the Freq.Phull
+// extension fetch through it is audio (players, stems, drag-out) or a
+// picture, so it now serves media only.
+// GET /open-folder handed its path straight to explorer.exe, which RUNS a
+// program when given one. A folder is now opened; a file is shown selected
+// in its folder; nothing is ever run.
+// ─── BEGIN FILE ROUTE SAFETY CORE ───
+const SERVABLE_MEDIA_RE = /\.(mp3|wav|wave|flac|ogg|oga|opus|m4a|aac|wma|aif|aiff|aifc|alac|mp4|m4v|mov|mkv|webm|avi|png|jpe?g|webp|gif|bmp)$/i;
+function isServableMedia(p) { return SERVABLE_MEDIA_RE.test(String(p || '').trim()); }
+// \\server\share\x.wav (or //server/..., \\?\UNC\...): touching it makes
+// Windows log in to that server with the user's NTLM hash. Only the app's
+// own window (a library on a NAS) may use one; an extension never needs to.
+function isNetworkPath(p) { return /^(\\\\|\/\/)/.test(String(p || '').trim()); }
+function networkPathRefused(p, caller) { return isNetworkPath(p) && caller !== 'app'; }
+// The command that shows p in the file manager without opening it.
+function revealCommand(p, isDir, platform) {
+  if (platform === 'win32') return { cmd: 'explorer.exe', args: isDir ? [p] : ['/select,', p] };
+  if (platform === 'darwin') return { cmd: 'open', args: isDir ? [p] : ['-R', p] };
+  return { cmd: 'xdg-open', args: [isDir ? p : path.dirname(p)] };
+}
+// ─── END FILE ROUTE SAFETY CORE ───
+
 app.get('/file', (req, res) => {
   const p = (req.query.path || '').trim();
   const forceDownload = req.query.download === '1' || req.query.download === 'true';
+  if (!isServableMedia(p)) {
+    slog('Refused /file (not audio, video or a picture): ' + p);
+    return res.status(403).json({ error: 'Only audio, video and picture files can be served' });
+  }
+  if (networkPathRefused(p, res.locals.apiCaller)) {
+    slog('Refused /file (network path, not from the app): ' + p);
+    return res.status(403).json({ error: 'Network paths are only served to the app' });
+  }
   slog('Serving file: ' + p + (forceDownload ? ' (download)' : ' (inline)'));
   // Resolve to absolute path - sendFile requires it
   const absPath = path.resolve(p);
@@ -8639,11 +8922,11 @@ app.get('/stems', async (req, res) => {
   const regSrc = getResourcePath('_phull_internal.py');
   if (!scriptSrc) {
     slog('stems.py not found anywhere');
-    return res.status(500).json({ error: 'Engine entry not found in app bundle — rebuild required' });
+    return res.status(500).json({ error: 'Engine entry not found in the app bundle. Rebuild required' });
   }
   if (!regSrc) {
     slog('_phull_internal.py not found anywhere');
-    return res.status(500).json({ error: 'Engine registry not found in app bundle — rebuild required' });
+    return res.status(500).json({ error: 'Engine registry not found in the app bundle. Rebuild required' });
   }
   const scriptTmp = path.join(os.tmpdir(), 'freqphull_stems.py');
   const regTmp = path.join(os.tmpdir(), '_phull_internal.py');
@@ -8822,7 +9105,7 @@ app.get('/stems', async (req, res) => {
               stems: stemFiles,
               output_dir: foundDir,
               recovered: true,
-              note: 'Stems separated successfully — recovered after pipe was closed early',
+              note: 'Stems separated (recovered after the pipe closed early)',
             };
             sse('done', recoveredMsg);
             lastDone = recoveredMsg;
@@ -8915,7 +9198,7 @@ app.get('/master', (req, res) => {
   const scriptSrc = getResourcePath('mastering.py');
   if (!scriptSrc) {
     slog('mastering.py not found anywhere');
-    return res.status(500).json({ error: 'Mastering engine not found in app bundle — rebuild required' });
+    return res.status(500).json({ error: 'Mastering engine not found in the app bundle. Rebuild required' });
   }
   const scriptTmp = path.join(os.tmpdir(), 'freqphull_mastering.py');
   try { fs.copyFileSync(scriptSrc, scriptTmp); }
@@ -9351,15 +9634,15 @@ app.post('/setup-cancel', (_, res) => {
 // Open a folder in the system file explorer (used by extension to reveal stems)
 app.get('/open-folder', (req, res) => {
   const p = (req.query.path || '').trim();
+  if (networkPathRefused(p, res.locals.apiCaller)) {
+    slog('Refused /open-folder (network path, not from the app): ' + p);
+    return res.status(403).json({ error: 'Network paths are only opened for the app' });
+  }
   if (!p || !fs.existsSync(p)) return res.status(404).json({ error: 'Path not found' });
   try {
-    if (process.platform === 'win32') {
-      spawn('explorer.exe', [p], { detached: true, stdio: 'ignore' }).unref();
-    } else if (process.platform === 'darwin') {
-      spawn('open', [p], { detached: true, stdio: 'ignore' }).unref();
-    } else {
-      spawn('xdg-open', [p], { detached: true, stdio: 'ignore' }).unref();
-    }
+    // A folder is opened; a file is only shown selected, never run.
+    const rc = revealCommand(p, fs.statSync(p).isDirectory(), process.platform);
+    spawn(rc.cmd, rc.args, { detached: true, stdio: 'ignore' }).unref();
     res.json({ ok: true });
   } catch (e) {
     slog('open-folder error: ' + e.message);

@@ -31,8 +31,8 @@ body{display:flex;flex-direction:column;background:var(--bg);color:var(--o);font
 @keyframes paneIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
 
 /* Backend offline notice */
-.offline-msg{padding:10px;margin-bottom:8px;background:rgba(232,64,64,.08);border:1px solid rgba(232,64,64,.2);border-radius:var(--r);font-size:10px;color:var(--red);line-height:1.5}
-.offline-msg b{color:var(--o);font-size:11px;display:block;margin-bottom:3px}
+.offline-msg,.refused-msg{padding:10px;margin-bottom:8px;background:rgba(232,64,64,.08);border:1px solid rgba(232,64,64,.2);border-radius:var(--r);font-size:10px;color:var(--red);line-height:1.5}
+.offline-msg b,.refused-msg b{color:var(--o);font-size:11px;display:block;margin-bottom:3px}
 
 /* YT card */
 .ytc{display:flex;align-items:center;gap:8px;padding:8px;background:var(--bg3);border:1px solid var(--b2);border-radius:var(--r);margin-bottom:8px;flex-wrap:wrap;animation:cardIn var(--t-slow) var(--e-spring)}
@@ -159,7 +159,7 @@ input[type=range]{flex:1;accent-color:var(--w)}.pr .pk{font-size:9px;color:var(-
   0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,0)}
   50%{box-shadow:0 0 0 3px rgba(245,158,11,.22)}
 }
-.qico{flex-shrink:0;width:12px;text-align:center}
+.qico{flex-shrink:0;width:12px;text-align:center;display:inline-flex;align-items:center;justify-content:center}
 .qico.downloading{animation:p 1.6s infinite}
 .qinfo{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .qn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

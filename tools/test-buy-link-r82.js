@@ -29,7 +29,7 @@ const ei = src.indexOf('// ─── END BUY LINK CORE ───');
 if (si < 0 || ei < 0) throw new Error('BUY LINK CORE markers not found');
 const sb = { URL, String, decodeURIComponent };
 vm.createContext(sb);
-vm.runInContext(src.slice(si, ei) + '\nthis.f = { findBuyLink, findProducerLinks };', sb);
+vm.runInContext(src.slice(si, ei) + '\nthis.f = { findBuyLink, findProducerLinks, findStatedKey };', sb);
 const { findBuyLink, findProducerLinks } = sb.f;
 const H = 'https:' + '//';   // (kept out of string literals: tools/xref.py strips from "//")
 const buy = (d, ch) => { const r = findBuyLink(d, ch); return r ? r.url : null; };
@@ -105,8 +105,37 @@ check('prose is not a handle', hs('Follow me on Instagram for more beats\nIG pos
 check('a BeatStars beat page on a subdomain is not the store', hs(H + 'sfv.beatstars.com/beat/n-faste-19578481') === '');
 check('zero-width character after a link is cut off (measured)', hs(H + 'sfv.beatstars.com​') === 'BeatStars:sfv');
 check('tracks looked up by the first version are looked up again',
-  src.includes('const PRODUCER_LINKS_VERSION = 2;') && /\(links\.v \|\| 1\) < PRODUCER_LINKS_VERSION/.test(src) && (src.match(/v: PRODUCER_LINKS_VERSION/g) || []).length === 2);
+  src.includes('const PRODUCER_LINKS_VERSION = 3;') && /\(links\.v \|\| 1\) < PRODUCER_LINKS_VERSION/.test(src) && (src.match(/v: PRODUCER_LINKS_VERSION/g) || []).length === 2);
 check('...and a failed new lookup still shows the old one', /if \(links\) return reply\(row\.buy_url, links, true\);/.test(src));
+
+// ── The key the producer states (Round 84: "add the given key from the beat maker if there is one") ──
+// Measured before these were written: the label strings of the 653-beat key
+// test set (684 labels) give 674 right, 10 missed ("key g", "Key a",
+// "key inc"), 0 wrong; 3 of 2,506 library titles state a key, all read right.
+const sk = (title, desc) => { const k = sb.f.findStatedKey(title, desc || ''); return k ? k.note + ' ' + k.mode : null; };
+const KEY_CASES = [
+  // real titles from the library
+  ['Amen | Lil Baby Type Beat | 134 BPM & Key Cmin - Prod. ThisisBiggz', 'C minor'],
+  ['Medic | Lil Baby Type Beat | 132 BPM & Key F#-min  Prod. ThisisBiggz x Whitlock', 'F# minor'],
+  ['The Worst Part | Lil Baby Type Beat | 138 BPM & Key C#- min Prod. ThisisBiggz', 'C# minor'],
+  // label formats from the 653-beat set
+  ['', 'KEY F# min', 'F# minor'], ['', 'Key: Bbm', 'Bb minor'], ['', 'key: a minor', 'A minor'], ['', 'KEY: g#min', 'G# minor'],
+  ['', 'key - a sharp minor', 'A# minor'], ['', 'Scale: A minor', 'A minor'], ['', 'Key: c', 'C major'], ['', 'Key = F#min', 'F# minor'],
+  ['', 'Key: Ebm / BPM 140', 'Eb minor'], ['', 'Key: Db major', 'Db major'],
+  ['', 'Tonalité : Ré mineur', 'D minor'], ['', 'tonalité: sol# mineur', 'G# minor'],
+  // not a key
+  ['Key Glock Type Beat 2024', null], ['the key is do what you love', null], ['Key: a great vibe', null],
+  ['monkey business', null], ['Keyboard in C', null], ['key of life', null],
+  ['Drill Type Beat [107BPM Cm]', null],                       // this app's own tag, not the producer's
+  ['', 'Key: Cm\nAlt version Key: C#m', null],                  // two different keys: trust neither
+  ['', 'Key: F#m\nKEY Gbmin', 'F# minor'],                       // the same key written twice
+];
+for (const c of KEY_CASES) {
+  const [title, desc, want] = c.length === 2 ? [c[0], '', c[1]] : c;
+  check('stated key: ' + JSON.stringify((title + ' ' + desc).trim()).slice(0, 70) + ' -> ' + want, sk(title, desc) === want, String(sk(title, desc)));
+}
+check('downloads and lookups both store the stated key',
+  (src.match(/statedKey: findStatedKey\(/g) || []).length === 2 && /statedKey: \(links && links\.statedKey\) \|\| findStatedKey\(row\.title, ''\) \|\| null/.test(src));
 
 // ── Wiring ──
 check('downloads store both (buy_url + producer_links)', src.includes('INSERT INTO history (title,channel,youtube_url,file_path,format,duration,thumbnail,buy_url,producer_links)'));

@@ -29,7 +29,7 @@
         <button data-fmt="flac">FLAC</button>
       </div>
     </div>
-    <button class="grab" id="grabBtn">⬇ Grab &amp; Analyze</button>
+    <button class="grab" id="grabBtn">Grab &amp; Analyze</button>
     <button class="pl-link hide" id="pl-link" title="Queue multiple videos from this playlist">≡ Grab playlist…</button>
   </div>
 
@@ -41,9 +41,9 @@
         <button class="pl-x" id="pl-close">✕</button>
       </div>
       <div class="pl-tools">
-        <button class="pl-btn" id="pl-all">✓ All</button>
-        <button class="pl-btn" id="pl-none">○ None</button>
-        <button class="pl-btn pl-go" id="pl-go">⬇ Add to queue</button>
+        <button class="pl-btn" id="pl-all">All</button>
+        <button class="pl-btn" id="pl-none">None</button>
+        <button class="pl-btn pl-go" id="pl-go">Add to queue</button>
       </div>
       <div class="pl-list" id="pl-list"></div>
     </div>
@@ -76,7 +76,7 @@
         <div class="ms"><div class="a">RMS</div><div class="b" id="xrms">-∞</div></div>
         <div class="ms"><div class="a">DR</div><div class="b" id="xdr">—</div></div>
       </div>
-      <div class="spl">SPECTRAL — LIVE</div>
+      <div class="spl">SPECTRAL · LIVE</div>
       <div class="sg">
         <div class="sr"><span class="n">Sub</span><div class="t"><div class="f" id="s0"></div></div></div>
         <div class="sr"><span class="n">Bass</span><div class="t"><div class="f" id="s1"></div></div></div>
@@ -99,7 +99,7 @@
     <div class="sec">CHORDS</div><div id="chords" class="cl"></div>
     <div class="sec">PITCH</div>
     <div class="pr"><span class="pv" id="plbl">0</span><input type="range" id="psl" min="-6" max="6" value="0" step="1"/><span class="pk" id="pkey">—</span></div>
-    <button class="bexp" id="expBtn">⬇ Export WAV</button>
+    <button class="bexp" id="expBtn">Export WAV</button>
     <div class="export-hint">After grabbing, drag from Chrome's download bar straight into FL Studio</div>
     <div class="sec">NOTES</div>
     <textarea class="nb" id="notesbox" placeholder="Lyrics, ideas…"></textarea>
@@ -145,7 +145,7 @@
   <div class="set-row">
     <div class="set-info">
       <div class="set-name">Auto-analyze after download</div>
-      <div class="set-desc">OFF by default (v4.2.1+) — bulk grabs stay snappy and never freeze the panel mid-queue. The desktop app analyzes downloads in the background regardless, so BPM/key will appear in History within seconds either way. Turn this ON if you want every download to also auto-load into the in-panel player + run an instant preview-analysis here. Single grabs only — multi-grabs always skip the in-panel preview to keep the queue moving.</div>
+      <div class="set-desc">OFF by default (v4.2.1+), so bulk grabs stay fast and never freeze the panel mid-queue. The desktop app analyzes downloads in the background regardless, so BPM/key will appear in History within seconds either way. Turn this ON if you want every download to also auto-load into the in-panel player + run an instant preview-analysis here. Single grabs only: multi-grabs always skip the in-panel preview to keep the queue moving.</div>
     </div>
     <label class="toggle">
       <input type="checkbox" id="autoanalyze-toggle"/>
@@ -155,7 +155,7 @@
   <div class="set-row">
     <div class="set-info">
       <div class="set-name">Parallel downloads</div>
-      <div class="set-desc">How many tracks download at the same time. 2 is a good default — queue moves faster without hammering the connection. Set 1 to restore one-at-a-time behavior.</div>
+      <div class="set-desc">How many tracks download at the same time. 2 is a good default: the queue moves faster without hammering the connection. Set 1 to restore one-at-a-time behavior.</div>
     </div>
     <select id="parallel-sel" class="sel">
       <option value="1">1</option>
@@ -167,7 +167,7 @@
   <div class="set-row">
     <div class="set-info">
       <div class="set-name">Freq.Phull Extension</div>
-      <div class="set-desc">v4.3.2 — Cynphull / Hood Knights<br/>Connects to the local desktop engine on 127.0.0.1:47891. Start the desktop app to use download + analyze.</div>
+      <div class="set-desc"><span id="ext-ver">v4.6.3</span> · Cynphull / Hood Knights<br/>Connects to the local desktop engine on 127.0.0.1:47891. Start the desktop app to use download + analyze.</div>
     </div>
   </div>
 </div>

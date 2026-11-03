@@ -32,9 +32,16 @@ source tree on this page is only useful if you want to build it yourself.
 A companion Chrome extension downloads and analyzes tracks from
 youtube.com directly, talking to the same local backend.
 
+## What's new in 0.7.44
+
+- **Important fix:** moving tracks to another drive (for example into a Stockpile on D:) could leave an empty file and delete the original if that drive was full. The app now checks for space, makes sure the copy really reached the disk and matches the original, and only then deletes the original.
+- If Freq.Phull ever can't start properly and a newer version exists, it now updates itself instead of getting stuck on the loading screen.
+- The update notice can no longer be hidden behind the loading screen.
+- Extension 4.6.1: no more "Engine offline" while downloads are running. The app was fine; the extension misread a busy moment as the app being gone.
+
 ## What's new in 0.7.43
 
-0.7.42 was published on 24 Oct with a packaging mistake: its background server could not start, so nothing worked. 0.7.43 fixes that and includes everything below. If you are on 0.7.42, the update is offered when the app opens.
+0.7.42 was published on 24 Oct with a packaging mistake: its background server could not start, so nothing worked. 0.7.43 fixes that and includes everything below. If you are on 0.7.42, download and run the latest installer from the Releases page: 0.7.42 cannot update itself.
 
 
 **Security fixes**

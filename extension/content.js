@@ -21,7 +21,7 @@ function inject() {
   b.innerHTML = '<img src="' + chrome.runtime.getURL('icons/icon32.png') + '" class="fp-i"/><span>Freq.Phull</span>';
   b.onclick = () => {
     chrome.runtime.sendMessage({ type: 'open-panel', data: getInfo() });
-    b.querySelector('span').textContent = '✓ Opened';
+    b.querySelector('span').textContent = 'Opened';
     setTimeout(() => b.querySelector('span').textContent = 'Freq.Phull', 1500);
   };
   box.appendChild(b);

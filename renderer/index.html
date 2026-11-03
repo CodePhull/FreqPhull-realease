@@ -206,6 +206,8 @@ body > *{position:relative;z-index:1;}
 #sidebar{width:210px;flex-shrink:0;background:var(--bg2);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:10px 0}
 .nav-sec{padding:14px 18px 6px;font-size:13px;font-weight:600;letter-spacing:0.14em;text-transform:uppercase;color:var(--hint)}
 .nav-btn{display:flex;align-items:center;gap:11px;padding:11px 18px;cursor:pointer;color:var(--muted);font-size:14px;transition:background var(--t-base) var(--e-out),color var(--t-base) var(--e-out),border-color var(--t-base) var(--e-out);border:none;background:transparent;width:100%;text-align:left;position:relative}
+/* Round 84: Topliner hidden again for the public release (request: "rehide the topliner so we can push it public"). Hidden, not removed: switchTab() refuses hidden tabs and the Ctrl+number shortcuts count visible tabs only. To show it, delete this rule and flip gauntlet PASS 121. */
+#nav-topliner, #tab-random { display: none !important; }
 .nav-btn:hover{color:var(--off);background:var(--wbg)}.nav-btn.on{color:var(--white);background:var(--wbg);font-weight:500}
 .nav-btn.on::before{content:'';position:absolute;left:0;top:6px;bottom:6px;width:2px;background:var(--white);border-radius:0 2px 2px 0}
 .nav-ico{width:17px;height:17px;flex-shrink:0;opacity:.5}.nav-btn.on .nav-ico,.nav-btn:hover .nav-ico{opacity:1}
@@ -913,9 +915,31 @@ input[type=range]{flex:1;accent-color:var(--white)}
   min-width:48px;text-align:right;
 }
 
-/* Cut-tool mode: change cursor app-wide so it's obvious */
-.daw-overlay.cut-mode .daw-clip{cursor:crosshair}
-.daw-overlay.cut-mode .daw-track-canvas{cursor:crosshair}
+/* Cursor per tool (FL Studio tools, see DAW_TOOLS in daw.js) */
+.daw-overlay.tool-slice .daw-track-lane,.daw-overlay.tool-slice .daw-clip{cursor:crosshair}
+.daw-overlay.tool-delete .daw-track-lane,.daw-overlay.tool-delete .daw-clip{cursor:not-allowed}
+.daw-overlay.tool-mute .daw-clip,.daw-overlay.tool-play .daw-clip,.daw-overlay.tool-play .daw-track-lane{cursor:pointer}
+.daw-overlay.tool-slip .daw-clip{cursor:ew-resize}
+.daw-overlay.tool-select .daw-track-lane,.daw-overlay.tool-select .daw-clip{cursor:default}
+.daw-overlay.tool-zoom .daw-track-lane,.daw-overlay.tool-zoom .daw-clip{cursor:zoom-in}
+.daw-overlay.tool-paint .daw-track-lane{cursor:copy}
+.daw-overlay.panning,.daw-overlay.panning *{cursor:grabbing !important}
+.daw-overlay:not(.tool-draw):not(.tool-paint) .daw-clip-handle{pointer-events:none}
+.daw-clip.muted{opacity:.5;background-image:repeating-linear-gradient(135deg,rgba(255,255,255,.06) 0 6px,transparent 6px 12px) !important}
+.daw-marquee{position:absolute;border:1px solid rgba(255,255,255,.65);background:rgba(255,255,255,.07);pointer-events:none;z-index:9}
+.daw-marquee.hidden{display:none}
+.daw-slice-guide{position:absolute;top:0;bottom:0;width:1px;background:#ff5555;box-shadow:0 0 4px rgba(255,85,85,.7);z-index:9;pointer-events:none}
+.daw-tools-menu-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;margin-left:2px;border:none;border-left:1px solid var(--border);border-radius:0 4px 4px 0;background:transparent;color:var(--off,#ddd);font-size:12px;font-weight:600;font-family:inherit;cursor:pointer;outline:none}
+.daw-tools-menu-btn:hover{background:var(--bg2);color:var(--white)}
+.daw-tools-menu-btn > *{pointer-events:none}
+.daw-tool-menu{position:fixed;z-index:calc(var(--z-dialog) + 5);min-width:260px;max-height:calc(100vh - 60px);overflow:auto;background:#141414;border:1px solid var(--border2,#2c2c2c);border-radius:8px;padding:4px;box-shadow:0 12px 32px rgba(0,0,0,.55)}
+.daw-tool-menu-head{padding:8px 10px 4px;font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--hint,#888)}
+.daw-tool-menu-item{display:grid;grid-template-columns:18px 1fr auto;align-items:center;gap:10px;width:100%;padding:6px 10px;border:none;border-radius:5px;background:transparent;color:var(--off,#ddd);font-size:12.5px;font-weight:500;font-family:inherit;text-align:left;cursor:pointer}
+.daw-tool-menu-item:hover:not([disabled]){background:var(--bg3,#222);color:#fff}
+.daw-tool-menu-item.on{color:#fff;background:rgba(255,255,255,.08)}
+.daw-tool-menu-item[disabled]{opacity:.35;cursor:default}
+.daw-tool-menu-ico{display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.daw-tool-menu-item kbd{font:600 10.5px ui-monospace,Consolas,monospace;color:var(--hint,#888);background:#0d0d0d;border:1px solid #2a2a2a;border-radius:4px;padding:1px 6px}
 
 /* Selected clip highlight */
 .daw-clip.selected{
@@ -927,6 +951,15 @@ input[type=range]{flex:1;accent-color:var(--white)}
   flex:1;overflow:auto;position:relative;
   background:#0a0a0a;
 }
+/* No smooth scrolling in the DAW: the app-wide '* { scroll-behavior: smooth }'
+ * animated every zoom step, so the next wheel notch read a half-way scroll
+ * position and the zoom slid off the pointer. */
+.daw-overlay,.daw-overlay *{scroll-behavior:auto !important}
+/* A scrollbar you can see and grab (the app-wide one is 8% white). */
+.daw-body::-webkit-scrollbar{width:12px;height:14px}
+.daw-body::-webkit-scrollbar-thumb{background:rgba(255,255,255,.22);border-radius:7px;border:3px solid #0a0a0a;background-clip:padding-box}
+.daw-body::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.38);background-clip:padding-box}
+.daw-body::-webkit-scrollbar-corner{background:#0a0a0a}
 .daw-tracks-area{
   position:relative;min-width:100%;
 }
@@ -949,8 +982,10 @@ input[type=range]{flex:1;accent-color:var(--white)}
   flex-shrink:0;height:36px;width:220px;
   position:sticky;left:0;z-index:12;
 }
+.daw-ruler-lane{position:relative;flex-shrink:0;height:36px;overflow:hidden;cursor:pointer}
+/* The ruler canvas is the width of the view and follows the scroll (daw.js). */
 .daw-ruler{
-  display:block;cursor:pointer;height:36px;
+  display:block;position:absolute;top:0;left:0;height:36px;
 }
 .daw-tracks{position:relative}
 .daw-track-row{
@@ -1077,7 +1112,7 @@ input[type=range]{flex:1;accent-color:var(--white)}
  * Uses transform + opacity for GPU-accelerated entrance - same easing as
  * the mini player compact transition (Material's decelerate curve). */
 .update-banner{
-  position:fixed;top:48px;right:14px;z-index:calc(var(--z-toast) + 10); /* above the toast stack (9998) — Install must never be covered */
+  position:fixed;top:48px;right:14px;z-index:calc(var(--z-splash) + 10); /* above the toast stack AND the loading screen — Install must never be covered (Round 82: 0.7.42 users stuck on the loading screen could not see it) */
   background:var(--bg2);border:1px solid var(--border2);border-radius:var(--r);
   padding:12px 14px;display:flex;align-items:center;gap:12px;
   box-shadow:0 12px 36px rgba(0,0,0,.55);
@@ -2966,6 +3001,20 @@ button > .ic:only-child,
 .hist-ctx-item.danger{color:#ff8a8a}
 .hist-ctx-item.danger:hover{background:rgba(255,80,80,.12); color:#ffb4b4}
 .hist-ctx-sep{height:1px; background:var(--border,#242424); margin:4px 0}
+/* Round 84: icon column + the Analyzer's beat header */
+.hist-ctx-item{display:flex; align-items:center; gap:10px}
+.hist-ctx-ico{width:16px; flex:0 0 16px; text-align:center; opacity:.75; font-size:12px}
+.hist-ctx-item:hover .hist-ctx-ico{opacity:1}
+.hist-ctx-head{padding:8px 12px 9px; margin-bottom:4px; border-bottom:1px solid var(--border,#242424); max-width:320px}
+.hist-ctx-head-t{color:#fff; font-weight:600; font-size:12.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.hist-ctx-head-s{color:var(--hint,#888); font-size:11.5px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.hist-ctx-head-k{color:var(--accent,#f59e0b); font-size:11.5px; font-weight:600; margin-top:4px}
+.an-beat-menu{min-width:240px}
+.an-beat-btn{display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:6px;
+  background:var(--bg3,#222); border:1px solid var(--border2,#2c2c2c); color:var(--off,#ddd);
+  font:500 12px 'Inter',system-ui,sans-serif; cursor:pointer; transition:background .12s,border-color .12s}
+.an-beat-btn:hover{background:var(--bg4,#2a2a2a); border-color:var(--accent,#f59e0b); color:#fff}
+.an-beat-btn.hidden{display:none}
 
 .app-notif-count{
   margin-left:8px; padding:1px 7px; border-radius:10px;
@@ -3337,11 +3386,6 @@ button:focus:not(:focus-visible){outline:none}
 .rb-seek-row{display:flex;align-items:center;gap:10px;width:100%;margin-bottom:26px}
 .rb-time{font-size:11px;color:var(--hint);font-variant-numeric:tabular-nums;width:34px;flex-shrink:0}
 .rb-time:last-child{text-align:right}
-/* Topliner is hidden for the 0.7.41 release while its autotune/recording
-   work is unfinished (it was hidden the same way for 0.7.38). This one rule
-   is the whole hide - no code is deleted, disabled or stubbed, and nothing
-   else opens the tab - so bringing it back is deleting this rule. */
-#nav-topliner, #tab-random { display: none !important; }
 
 /* Round 75 ("that pick a beat thing is ugly asf and overshoots"):
    .rb-card is a column flex container with align-items:center, which makes
@@ -3866,12 +3910,12 @@ button:focus:not(:focus-visible){outline:none}
       <div class="card">
         <div class="drop" id="drop-analyze" onclick="document.getElementById('file-analyze').click()">
           <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-          <h3>Drop an audio file here</h3><p>or click to browse — MP3 · WAV · FLAC · OGG · M4A</p>
+          <h3>Drop an audio file here</h3><p>or click to browse: MP3 · WAV · FLAC · OGG · M4A</p>
         </div>
         <input type="file" id="file-analyze" accept="audio/*" style="display:none" onchange="loadAnalyzeFile(event)">
       </div>
       <div class="card hidden" id="player-card">
-        <div class="sh"><div class="sh-title" id="player-name">—</div><div style="font-size:13px;color:var(--hint)" id="hist-lbl"></div></div>
+        <div class="sh"><div class="sh-title" id="player-name">—</div><div style="display:flex;align-items:center;gap:10px"><div style="font-size:13px;color:var(--hint)" id="hist-lbl"></div><button type="button" class="an-beat-btn hidden" id="an-beat-btn" onclick="openAnalyzeBeatMenu(this)" data-i18n-title="anBeatBtnTip" title="Buy the beat, the producer's links, YouTube, send to Stems, Transcribe or Convert - or right-click anywhere here"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span data-i18n="anBeatBtn">Beat options</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="6 9 12 15 18 9"/></svg></button></div></div>
         <div class="wave-wrap" id="wave-wrap" onclick="seekWave(event)">
           <canvas id="waveform"></canvas><div class="playbar" id="playbar" style="left:0%"></div>
         </div>
@@ -3977,7 +4021,7 @@ button:focus:not(:focus-visible){outline:none}
         <div id="key-candidates" style="display:none;padding:0 4px 12px"></div>
         <div class="ag">
           <div class="ag-card"><div data-i18n="uiChordProg" class="ag-title">Chord Progressions</div><div class="chord-list" id="chord-list"><div data-i18n="uiAnalyzeFirst" style="font-size:14px;color:var(--hint)">Analyze a track first</div></div></div>
-          <div class="ag-card"><div data-i18n="uiCompatKeys" class="ag-title">Compatible Keys — Camelot</div><div class="cam-grid" id="cam-grid"><div style="font-size:14px;color:var(--hint)">—</div></div></div>
+          <div class="ag-card"><div data-i18n="uiCompatKeys" class="ag-title">Compatible Keys (Camelot)</div><div class="cam-grid" id="cam-grid"><div style="font-size:14px;color:var(--hint)">—</div></div></div>
           <div class="ag-card"><div data-i18n="uiClosestScale" class="ag-title">Closest Scale Match</div><div class="scale-family-list" id="scale-family-list"><div data-i18n="uiAnalyzeFirst" style="font-size:14px;color:var(--hint)">Analyze a track first</div></div></div>
           <div class="ag-card">
             <div data-i18n="uiPitchPreview" class="ag-title">Pitch Preview</div>
@@ -4006,13 +4050,13 @@ button:focus:not(:focus-visible){outline:none}
 
     <!-- SEPARATOR -->
     <div class="tab-pane" id="tab-stems">
-      <div class="ph"><div class="ph-title">Separator</div><div class="ph-sub">Split any track into individual stems — vocals, drums, bass &amp; more</div></div>
+      <div class="ph"><div class="ph-title">Separator</div><div class="ph-sub">Split any track into individual stems: vocals, drums, bass &amp; more</div></div>
 
       <!-- Drop zone -->
       <div class="card">
         <div class="drop" id="drop-stems" onclick="document.getElementById('file-stems').click()">
           <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="5" y1="4" x2="5" y2="20"/><line x1="10" y1="4" x2="10" y2="20"/><line x1="15" y1="4" x2="15" y2="20"/><line x1="20" y1="4" x2="20" y2="20"/></svg>
-          <h3 id="stems-drop-title">Drop a track to separate</h3><p id="stems-drop-sub">or click to browse — MP3 · WAV · FLAC · OGG · M4A</p>
+          <h3 id="stems-drop-title">Drop a track to separate</h3><p id="stems-drop-sub">or click to browse: MP3 · WAV · FLAC · OGG · M4A</p>
         </div>
         <input type="file" id="file-stems" accept="audio/*" style="display:none" onchange="loadSeparatorFile(event)">
       </div>
@@ -4037,7 +4081,7 @@ button:focus:not(:focus-visible){outline:none}
             <button class="fmt on" data-quality="high"  onclick="setStemQuality(this)"><span class="stem-q-high">High</span></button>
             <button class="fmt"    data-quality="ultra" onclick="setStemQuality(this)"><span class="stem-q-ultra">Ultra</span></button>
           </div>
-          <div style="font-size:12px;color:var(--hint);margin-top:8px" id="stems-quality-desc">Balanced — 1 shift, recommended</div>
+          <div style="font-size:12px;color:var(--hint);margin-top:8px" id="stems-quality-desc">Balanced (1 shift, recommended)</div>
         </div>
 
         <!-- Direct mode toggle -->
@@ -4053,8 +4097,8 @@ button:focus:not(:focus-visible){outline:none}
         <label class="direct-toggle" style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);margin-bottom:10px;cursor:pointer">
           <input type="checkbox" id="stems-split-lead" onchange="setSplitLead(this.checked)" style="margin-top:3px;flex-shrink:0">
           <div style="flex:1">
-            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-split-lead-lbl"><span data-i18n="uiSplitLead">Split lead vocal from BV / samples</span> <span data-i18n="uiBestEffort" style="font-weight:400;color:var(--hint);font-size:11px">— best effort</span></div>
-            <div data-i18n="uiSplitLeadDesc" style="font-size:11px;color:var(--hint);margin-top:2px" id="stems-split-lead-desc">Adds an extra pass that separates the vocals stem into "lead_vocal" (main performance) and "back_vocal" (harmonies + ad-libs + samples). Adds ~30-60s on CPU. Quality varies by track — perfect on clean pop/R&amp;B, less reliable on dense rap.</div>
+            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-split-lead-lbl"><span data-i18n="uiSplitLead">Split lead vocal from BV / samples</span> <span data-i18n="uiBestEffort" style="font-weight:400;color:var(--hint);font-size:11px">(best effort)</span></div>
+            <div data-i18n="uiSplitLeadDesc" style="font-size:11px;color:var(--hint);margin-top:2px" id="stems-split-lead-desc">Adds an extra pass that separates the vocals stem into "lead_vocal" (main performance) and "back_vocal" (harmonies + ad-libs + samples). Adds ~30-60s on CPU. Quality varies by track: great on clean pop/R&amp;B, less reliable on dense rap.</div>
           </div>
         </label>
 
@@ -4065,8 +4109,8 @@ button:focus:not(:focus-visible){outline:none}
         <label class="direct-toggle" style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);margin-bottom:10px;cursor:pointer">
           <input type="checkbox" id="stems-ensemble" onchange="setEnsemble(this.checked)" style="margin-top:3px;flex-shrink:0">
           <div style="flex:1">
-            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-ensemble-lbl"><span data-i18n="uiEnsemble">Ensemble — better piano / guitar / other</span> <span data-i18n="uiQualityBonus" style="font-weight:400;color:var(--hint);font-size:11px">— quality-bonus</span></div>
-            <div data-i18n="uiEnsembleDesc" style="font-size:11px;color:var(--hint);margin-top:2px" id="stems-ensemble-desc">Runs a second Stage 2 model and averages outputs on harmonic stems. Lifts SDR by 0.3-0.8 dB and reduces model-specific artifacts (kick bleed, attack smearing). Adds ~30% to Stage 2 runtime. Requires quality 'high' or 'ultra' — ignored on 'fast'.</div>
+            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-ensemble-lbl"><span data-i18n="uiEnsemble">Ensemble (better piano, guitar, other)</span> <span data-i18n="uiQualityBonus" style="font-weight:400;color:var(--hint);font-size:11px">(quality bonus)</span></div>
+            <div data-i18n="uiEnsembleDesc" style="font-size:11px;color:var(--hint);margin-top:2px" id="stems-ensemble-desc">Runs a second Stage 2 model and averages outputs on harmonic stems. Lifts SDR by 0.3-0.8 dB and reduces model-specific artifacts (kick bleed, attack smearing). Adds ~30% to Stage 2 runtime. Requires quality 'high' or 'ultra'. Ignored on 'fast'.</div>
           </div>
         </label>
 
@@ -4078,7 +4122,7 @@ button:focus:not(:focus-visible){outline:none}
         <label class="direct-toggle" style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);margin-bottom:10px;cursor:pointer">
           <input type="checkbox" id="stems-vocal-ensemble" onchange="setVocalEnsemble(this.checked)" style="margin-top:3px;flex-shrink:0">
           <div style="flex:1">
-            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-vocal-ensemble-lbl"><span data-i18n="uiVocalEnsemble">Vocal ensemble — cleaner vocals</span> <span data-i18n="uiVocalBonus" style="font-weight:400;color:var(--hint);font-size:11px">— vocal-quality bonus</span></div>
+            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-vocal-ensemble-lbl"><span data-i18n="uiVocalEnsemble">Vocal ensemble (cleaner vocals)</span> <span data-i18n="uiVocalBonus" style="font-weight:400;color:var(--hint);font-size:11px">(vocal quality bonus)</span></div>
             <div data-i18n="uiVocalEnsembleDesc" style="font-size:11px;color:var(--hint);margin-top:2px" id="stems-vocal-ensemble-desc">Runs an additional vocal isolation model (different architecture) and averages outputs with the primary. Cancels each model's specific weaknesses (BS-Roformer sibilance leak, MDX-Net breath softness). Lifts vocal SDR by 0.3-0.6 dB. Cost: roughly doubles Stage 1 runtime.</div>
           </div>
         </label>
@@ -4089,7 +4133,7 @@ button:focus:not(:focus-visible){outline:none}
         <label class="direct-toggle" style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);margin-bottom:20px;cursor:pointer">
           <input type="checkbox" id="stems-dereverb" onchange="setDereverb(this.checked)" style="margin-top:3px;flex-shrink:0">
           <div style="flex:1">
-            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-dereverb-lbl"><span data-i18n="uiDereverb">De-reverb vocal</span> <span data-i18n="uiDryVocal" style="font-weight:400;color:var(--hint);font-size:11px">— dry vocal for sampling</span></div>
+            <div style="font-size:13px;font-weight:600;color:var(--white)" id="stems-dereverb-lbl"><span data-i18n="uiDereverb">De-reverb vocal</span> <span data-i18n="uiDryVocal" style="font-weight:400;color:var(--hint);font-size:11px">(dry vocal for sampling)</span></div>
             <div data-i18n="uiDereverbDesc" style="font-size:11px;color:var(--hint);margin-top:2px" id="stems-dereverb-desc">Removes reverb tail and slap echo from the isolated vocal stem. Replaces the wet vocal with a dry version. Targets "lead_vocal" when the split toggle is on, otherwise the merged "vocals" stem. Adds ~20-40s on CPU.</div>
           </div>
         </label>
@@ -4119,9 +4163,9 @@ button:focus:not(:focus-visible){outline:none}
               <select id="qa-preset"
                       class="qa-select"
                       onchange="setFullnessPreset(this.value)">
-                <option data-i18n="uiFullSubtle" value="subtle">Subtle — barely-there enhancement</option>
-                <option data-i18n="uiFullBalanced" value="balanced" selected>Balanced — default sweet spot</option>
-                <option data-i18n="uiFullAggressive" value="aggressive">Aggressive — for very thin stems</option>
+                <option data-i18n="uiFullSubtle" value="subtle">Subtle (barely-there enhancement)</option>
+                <option data-i18n="uiFullBalanced" value="balanced" selected>Balanced (default)</option>
+                <option data-i18n="uiFullAggressive" value="aggressive">Aggressive (for very thin stems)</option>
               </select>
             </div>
 
@@ -4237,15 +4281,15 @@ button:focus:not(:focus-visible){outline:none}
                 <path d="M3 12h4l3 8 4-16 3 8h4"/>
               </svg>
               <span data-i18n="uiMaster">Master</span>
-              <span data-i18n="uiRuleBased" class="master-hint">— rule-based, no AI</span>
+              <span data-i18n="uiRuleBased" class="master-hint">(rule-based, no AI)</span>
             </div>
           </div>
           <div class="master-row">
             <select id="master-preset" class="master-preset-select" onchange="onMasterPresetChange()">
-              <option data-i18n="uiMasterLoud" value="loudness_normalize">Loudness Normalize — hit −14 LUFS</option>
-              <option data-i18n="uiMasterBright" value="bright">Bright — adds air (+2 dB &gt; 6 kHz)</option>
-              <option data-i18n="uiMasterWarm" value="warm">Warm — adds body (+2 dB &lt; 250 Hz)</option>
-              <option data-i18n="uiMasterRef" value="reference_match">Reference Match — match a track you like</option>
+              <option data-i18n="uiMasterLoud" value="loudness_normalize">Loudness Normalize (−14 LUFS)</option>
+              <option data-i18n="uiMasterBright" value="bright">Bright: adds air (+2 dB &gt; 6 kHz)</option>
+              <option data-i18n="uiMasterWarm" value="warm">Warm: adds body (+2 dB &lt; 250 Hz)</option>
+              <option data-i18n="uiMasterRef" value="reference_match">Reference Match: match a track you like</option>
             </select>
             <button class="btn pri" id="btn-master" onclick="startMastering()">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="margin-right:5px;vertical-align:-1px"><polygon points="5 3 19 12 5 21" fill="currentColor"/></svg>
@@ -4296,7 +4340,7 @@ button:focus:not(:focus-visible){outline:none}
 
     <!-- TRANSCRIBE -->
     <div class="tab-pane" id="tab-transcribe">
-      <div class="ph"><div class="ph-title">Transcribe</div><div class="ph-sub">AI converts vocals or audio to text — runs locally, offline</div></div>
+      <div class="ph"><div class="ph-title">Transcribe</div><div class="ph-sub">AI converts vocals or audio to text. Runs locally, offline</div></div>
       <div class="card">
         <div class="drop" id="drop-trans" onclick="document.getElementById('file-trans').click()">
           <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="14" y2="13"/><line x1="8" y1="17" x2="11" y2="17"/></svg>
@@ -4304,7 +4348,7 @@ button:focus:not(:focus-visible){outline:none}
         </div>
         <input type="file" id="file-trans" accept="audio/*" style="display:none" onchange="startTranscribe(event)">
         <div class="row mt" style="gap:10px">
-          <select id="wmodel" style="flex:1;height:42px;font-size:13px;padding:0 12px"><option data-i18n="uiModelTiny" value="tiny">Tiny — fastest</option><option data-i18n="uiModelBase" value="base" selected>Base — recommended</option><option data-i18n="uiModelSmall" value="small">Small</option><option data-i18n="uiModelMedium" value="medium">Medium — best</option></select>
+          <select id="wmodel" style="flex:1;height:42px;font-size:13px;padding:0 12px"><option data-i18n="uiModelTiny" value="tiny">Tiny (fastest)</option><option data-i18n="uiModelBase" value="base" selected>Base (recommended)</option><option data-i18n="uiModelSmall" value="small">Small</option><option data-i18n="uiModelMedium" value="medium">Medium (best)</option></select>
           <select id="wlang" style="flex:1;height:42px;font-size:13px;padding:0 12px"><option data-i18n="uiAutoDetect" value="auto">Auto-detect</option><option data-i18n="uiLangBi" value="bi">Bilingual (FR + EN)</option><option data-i18n="uiLangPatois" value="patois">Jamaican Patois (+ EN)</option><option data-i18n="uiLangIgbo" value="ig">Igbo (+ EN)</option><option data-i18n="uiLangEn" value="en">English</option><option data-i18n="uiLangFr" value="fr">French</option><option data-i18n="uiLangEs" value="es">Spanish</option><option data-i18n="uiLangEsEn" value="es-en">Spanish (+ EN)</option><option data-i18n="uiLangPt" value="pt">Portuguese</option><option data-i18n="uiLangPtEn" value="pt-en">Portuguese (+ EN)</option><option value="yo">Yoruba</option><option data-i18n="uiLangYoEn" value="yo-en">Yoruba (+ EN)</option><option value="sw">Swahili</option><option data-i18n="uiLangSwEn" value="sw-en">Swahili (+ EN)</option><option data-i18n="uiLangHa" value="ha">Hausa</option><option data-i18n="uiLangHaEn" value="ha-en">Hausa (+ EN)</option></select>
         </div>
         <button class="btn pri mt" id="btn-trans-start" onclick="clickTranscribeStart()" disabled style="width:100%;height:44px" data-i18n="transStartBtn">Start transcription</button>
@@ -4652,7 +4696,7 @@ button:focus:not(:focus-visible){outline:none}
           <div class="rb-record-status hidden" id="rb-record-status">
             <span class="rb-rec-dot"></span>
             <span id="rb-record-time">0:00</span>
-            <span id="rb-record-hint">Recording over the beat — hit stop when you're done</span>
+            <span id="rb-record-hint">Recording over the beat. Hit stop when you're done</span>
             <div class="rb-meter-track rb-meter-track-mini"><div class="rb-meter-fill"></div></div>
             <span class="rb-meter-db rb-meter-db-mini">—</span>
           </div>
@@ -4791,7 +4835,7 @@ button:focus:not(:focus-visible){outline:none}
 
     <!-- CONVERT (Round 81) -->
     <div class="tab-pane" id="tab-convert">
-      <div class="ph"><div data-i18n="convGo" class="ph-title">Convert</div><div data-i18n="convSub" class="ph-sub">Convert audio files to MP3, WAV, FLAC, AIFF, M4A, OGG and more — in batches</div></div>
+      <div class="ph"><div data-i18n="convGo" class="ph-title">Convert</div><div data-i18n="convSub" class="ph-sub">Convert audio files to MP3, WAV, FLAC, AIFF, M4A, OGG and more, in batches</div></div>
       <div class="card" id="conv-drop" ondragover="convDragOver(event)" ondragleave="convDragLeave(event)" ondrop="convDrop(event)"
            style="border:1.5px dashed var(--border2, rgba(255,255,255,.18));text-align:center;padding:26px 16px;cursor:pointer" onclick="document.getElementById('conv-input').click()">
         <div data-i18n="convDropTitle" style="font-size:15px;font-weight:600">Drop audio or video files here</div>
@@ -4867,7 +4911,7 @@ button:focus:not(:focus-visible){outline:none}
 
     <!-- HISTORY -->
     <div class="tab-pane" id="tab-history">
-      <div class="ph"><div class="ph-title">History</div><div class="ph-sub">Every track downloaded — BPM and key saved automatically</div></div>
+      <div class="ph"><div class="ph-title">History</div><div class="ph-sub">Every track you download, with BPM and key saved automatically</div></div>
 
       <!-- Search + Filter + Select Mode Toggle -->
       <div class="row mb" style="gap:6px">
@@ -4921,7 +4965,7 @@ button:focus:not(:focus-visible){outline:none}
       <!-- Stockpile Folder Setting (only visible in select mode) -->
       <div id="hist-stockpile-row" class="stockpile-row hidden">
         <span class="stockpile-lbl"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v13H3zM3 7l3-4h12l3 4M12 3v17"/></svg> Stockpile:</span>
-        <span data-i18n-title="uiClickToChange" class="stockpile-path" id="stockpile-path" title="Click to change" onclick="pickStockpileFolder()">Not set — click to choose</span>
+        <span data-i18n-title="uiClickToChange" class="stockpile-path" id="stockpile-path" title="Click to change" onclick="pickStockpileFolder()">Not set. Click to choose</span>
       </div>
 
       <div id="hist-list"><div class="hist-empty">No history yet</div></div>
@@ -4962,7 +5006,7 @@ button:focus:not(:focus-visible){outline:none}
           <div class="sh-title" id="sp-root-title">Stockpile destination</div>
         </div>
         <div class="row">
-          <span data-i18n-title="uiClickToChange" class="stockpile-path" id="sp-root-path" style="flex:1" title="Click to change" onclick="pickStockpileFolder()">Not set — click to choose</span>
+          <span data-i18n-title="uiClickToChange" class="stockpile-path" id="sp-root-path" style="flex:1" title="Click to change" onclick="pickStockpileFolder()">Not set. Click to choose</span>
         </div>
         <div class="sp-hint" id="sp-root-hint">Tagged tracks move into <code>{root}/{folder name}/</code> when committed.</div>
       </div>
@@ -4977,7 +5021,7 @@ button:focus:not(:focus-visible){outline:none}
         <div id="sp-folder-grid" class="sp-folder-grid">
           <div class="sp-empty" id="sp-folder-empty">
             <div style="font-size:14px;margin-bottom:8px">No folders yet.</div>
-            <div style="font-size:12px;color:var(--hint)">Create your first style folder — Cali Trap, Detroit, Atlanta Trap, Drill, whatever scenes you work in.</div>
+            <div style="font-size:12px;color:var(--hint)">Create your first style folder: Cali Trap, Detroit, Atlanta Trap, Drill, whatever scenes you work in.</div>
           </div>
         </div>
       </div>
@@ -5066,7 +5110,7 @@ button:focus:not(:focus-visible){outline:none}
         <input type="text" id="sp-modal-name" data-i18n-ph="spNamePh" placeholder="e.g. Cali Trap" class="modal-input"/>
         <label class="card-lbl" id="sp-modal-desc-lbl">Description (optional)</label>
         <input type="text" id="sp-modal-desc" data-i18n-ph="spDescPh" placeholder="e.g. West coast trap, melodic minor hooks, hard 808s" class="modal-input"/>
-        <label class="card-lbl" id="sp-modal-seeds-lbl">Artist seeds — comma-separated</label>
+        <label class="card-lbl" id="sp-modal-seeds-lbl">Artist seeds (comma-separated)</label>
         <input type="text" id="sp-modal-seeds" data-i18n-ph="spSeedsPh" placeholder="e.g. Mozzy, Luh Tyj, Sleepy Hallow" class="modal-input"/>
         <div class="sp-hint" id="sp-modal-seeds-hint">When a track filename mentions any of these, it'll be auto-suggested for this folder.</div>
         <div class="modal-actions">
@@ -5092,7 +5136,7 @@ button:focus:not(:focus-visible){outline:none}
       <img src="../assets/hk-logo.png" alt="HK" onerror="this.style.opacity='0'"/>
     </div>
     <div data-i18n="setupWelcome" class="setup-title">Welcome to Freq.Phull</div>
-    <div data-i18n="setupSub" class="setup-sub" id="setup-sub">Set up the AI engines to unlock stem separation and lyric transcription</div>
+    <div data-i18n="setupSub" class="setup-sub" id="setup-sub">Set up the AI engines to use stem separation and lyric transcription</div>
 
     <!-- Confirmation card (shown initially) -->
     <div id="setup-confirm">
@@ -5121,7 +5165,7 @@ button:focus:not(:focus-visible){outline:none}
       </div>
       <div class="setup-buttons">
         <button data-i18n="setupBegin" class="btn pri" id="setup-start-btn" onclick="startEnginesSetup()" style="width:100%;height:50px;font-size:15px">Begin Setup</button>
-        <button data-i18n="uiSetupSkipLater" class="btn xs" id="setup-skip-btn" onclick="skipEnginesSetup()" style="width:100%;margin-top:8px">Skip — I'll set up later</button>
+        <button data-i18n="uiSetupSkipLater" class="btn xs" id="setup-skip-btn" onclick="skipEnginesSetup()" style="width:100%;margin-top:8px">Skip, I'll set up later</button>
       </div>
       <div data-i18n="uiSetupRerun" class="setup-fineprint">You can re-run setup anytime from Settings → Engines.</div>
     </div>
@@ -5142,7 +5186,7 @@ button:focus:not(:focus-visible){outline:none}
       </div>
       <div class="setup-step" id="setup-step-msg" style="display:none"></div>
       <span id="setup-prog-detail" style="display:none"></span>
-      <div data-i18n="uiSetupProgressNote" class="setup-fineprint" style="margin-top:18px">Downloading engines and AI models. Setup keeps running even if you close this dialog — you can reopen and rejoin from Settings.</div>
+      <div data-i18n="uiSetupProgressNote" class="setup-fineprint" style="margin-top:18px">Downloading engines and AI models. Setup keeps running even if you close this dialog. You can reopen and rejoin from Settings.</div>
       <div style="margin-top:14px">
         <button data-i18n="setupHide" class="btn xs" onclick="hideSetupModal()" style="width:100%">Hide window (setup keeps running)</button>
         <button data-i18n="setupCancel" class="btn xs" onclick="cancelEnginesSetup()" style="width:100%;margin-top:6px;color:#e84040">Cancel setup</button>
