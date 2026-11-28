@@ -81,7 +81,10 @@ const route = src.slice(src.indexOf("app.get('/download'"), src.indexOf("app.get
 check('the disconnect handler asks the core and only aborts on "abort"',
   /req\.on\('close', \(\) => \{\s*const act = onDownloadClientGone\(_dlReleased, _dlFinishing\);\s*if \(act === 'nothing'\) return;\s*if \(act === 'keep'\) \{[\s\S]{0,200}return;\s*\}[\s\S]{0,120}_dlAborted = true;\s*try \{ if \(_dlChild\) _dlChild\.kill\(\); \} catch \{\}\s*try \{ cleanupStaging\(\); \} catch \{\}/.test(route));
 check('yt-dlp\'s exit asks the core first: a cancelled run returns before any report or retry',
-  /p\.on\('close', async code => \{\s*slog\('yt-dlp exit code: ' \+ code\);[\s\S]{0,200}const outcome = onYtdlpExit\(_dlAborted, code\);\s*if \(outcome === 'cancelled'\) \{[\s\S]{0,250}return res\.end\(\);\s*\}\s*if \(outcome === 'finish'\) _dlFinishing = true;[^\n]*\n\s*if \(outcome === 'failed'\) \{/.test(route)
+  /p\.on\('close', async code => \{\s*slog\('yt-dlp exit code: ' \+ code\);[\s\S]{0,200}const outcome = onYtdlpExit\(_dlAborted, code\);\s*if \(outcome === 'cancelled'\) \{[\s\S]{0,250}return res\.end\(\);\s*\}\s*if \(outcome === 'finish'\) _dlFinishing = true;[^\n]*\n[\s\S]{0,1600}?if \(outcome === 'failed' && !recovered\) \{/.test(route)
+  // 0.7.46: the conversion fallback (test-download-convert-fallback-r85.js)
+  // sits between the two; it too runs only for 'failed', never 'cancelled'.
+  && /if \(outcome === 'failed' && !_dlFallbackTried && classifyYtdlpError/.test(route)
   && route.indexOf("const outcome = onYtdlpExit(_dlAborted, code);") < route.indexOf("report('ytdlp.' + (isSigBroken"));
 
 console.log(fails ? '\n' + fails + ' FAILED' : '\nall download-disconnect checks passed');

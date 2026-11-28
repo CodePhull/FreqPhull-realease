@@ -29,7 +29,9 @@ const ei = src.indexOf('// ─── END BIN CANDIDATES ───');
 if (si < 0 || ei < 0) throw new Error('BIN CANDIDATES markers not found in server.js');
 const region = src.slice(si, ei);
 function resolveWith(RES, dirname, exists) {
-  const sb = { path: path.win32, RES, __dirname: dirname, name: 'yt-dlp', exe: '.exe',
+  // PORTABLE_RESCUE_DIR (0.7.48): null = not the portable build; the rescue
+  // folder is tested in test-portable-rescue-r88.js.
+  const sb = { path: path.win32, RES, __dirname: dirname, name: 'yt-dlp', exe: '.exe', PORTABLE_RESCUE_DIR: null,
     asarUnpacked: dirname.replace(/[\\/]app\.asar([\\/]|$)/, (m, tail) => '/app.asar.unpacked' + tail) };
   vm.createContext(sb);
   vm.runInContext(region + '\nthis.__c = candidates;', sb);

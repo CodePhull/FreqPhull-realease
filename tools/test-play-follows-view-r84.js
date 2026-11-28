@@ -50,7 +50,8 @@ const sb = {
 };
 vm.createContext(sb);
 const shuffleCore = app.slice(app.indexOf('// ─── BEGIN SHUFFLE HISTORY CORE'), app.indexOf('// ─── END SHUFFLE HISTORY CORE'));
-vm.runInContext(shuffleCore + '\n' + fnSrc('histVisibleRows') + '\n' + fnSrc('histFollowPlayList') + '\n' + fnSrc('toggleCheckAll') +
+// 0.7.47: histVisibleRows also asks the hidden-folder helpers (no folder hidden here).
+vm.runInContext('var spFolders = [];\n' + shuffleCore + '\n' + fnSrc('histVisibleRows') + '\n' + fnSrc('histHiddenFolderIds') + '\n' + fnSrc('histIsHidden') + '\n' + fnSrc('histFollowPlayList') + '\n' + fnSrc('toggleCheckAll') +
   '\nthis.api = { histVisibleRows, histFollowPlayList, toggleCheckAll, retargetPlayList, shufflePickNext, get pl() { return analyzePlaylist; }, set pl(v) { analyzePlaylist = v; } };', sb);
 const A = sb.api;
 const ids = (rows) => rows.map((r) => r.id).join(',');

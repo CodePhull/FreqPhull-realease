@@ -49,7 +49,10 @@ const upd = src.slice(src.indexOf('async function checkAndUpdateYtdlp('), src.in
 check('updates are written to <userData>\\bin, never over the bundled copy',
   upd.includes('const tmp = USER_YTDLP + \'.new\';') && !upd.includes("live + '.new'"));
 check('yt-dlp downloads are checked against the published SHA-256', upd.includes("if (got !== expected) throw new Error('checksum mismatch"));
-check('bin(\'yt-dlp\') prefers the updated copy', /function bin\(name\) \{[\s\S]{0,200}if \(name === 'yt-dlp'\) \{\s*const u = userYtdlpPath\(\);/.test(src));
+// 0.7.49: the lookup moved to binResolve() (bin() = binResolve() + asking
+// SELF REPAIR when nothing is found); this guard followed the rename.
+check('bin(\'yt-dlp\') prefers the updated copy', /function binResolve\(name\) \{[\s\S]{0,200}if \(name === 'yt-dlp'\) \{\s*const u = userYtdlpPath\(\);/.test(src)
+  && /function bin\(name\) \{\s*const p = binResolve\(name\);/.test(src));
 check('...unless the bundled copy is at least as new', upd.includes('compareYtdlpVersions(bundledVer, userVer) >= 0') && upd.includes('_userYtdlpPreferred = false'));
 check('the cached version is refreshed after an update', (upd.match(/_ytdlpVersion = null;/g) || []).length >= 2);
 const deno = src.slice(src.indexOf('async function ensureDeno('), src.indexOf("app.get('/ytdlp/status'"));

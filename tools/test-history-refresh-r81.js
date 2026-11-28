@@ -25,15 +25,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function makeEnv(fetchMs) {
   const env = { fetches: 0, renders: 0, version: 0, lastRendered: -1 };
+  // 0.7.48: the block also reads GET /history/version (not counted here -
+  // this test is about /history fetches), sets up a 30 s check, and only
+  // accepts a list from /history, as the real server sends.
   const sb = {
-    setTimeout, clearTimeout, API: 'http://x', histData: null,
-    fetch: async () => {
+    setTimeout, clearTimeout, AbortController, Array, API: 'http://x', histData: null,
+    setInterval: () => 0, window: { addEventListener() {} }, document: { hidden: false, addEventListener() {} }, diagLog() {},
+    fetch: async (url) => {
+      if (/\/history\/version$/.test(url)) return { json: async () => ({ version: env.version, boot: 'b' }) };
       env.fetches++;
       const v = env.version;               // snapshot of server state at request time
       await sleep(fetchMs);
-      return { json: async () => ({ v }) };
+      return { json: async () => [{ v }] };
     },
-    renderHistory: () => { env.renders++; env.lastRendered = sb.histData.v; },
+    renderHistory: () => { env.renders++; env.lastRendered = sb.histData[0].v; },
   };
   vm.createContext(sb);
   vm.runInContext(region + '\nthis.__fire = requestHistoryRefresh;', sb);

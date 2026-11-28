@@ -43,7 +43,8 @@ check('row not in the filtered list: limit unchanged', histLimitToShow(150, -1) 
 
 const impl = app.slice(app.indexOf('function _renderHistoryImpl('), app.indexOf('async function hydrateAllHistoryTags('));
 check('only the first page of the filtered list is drawn', impl.includes('const rows = allRows.slice(0, _histRenderLimit);'));
-check('the search count still reports the full list', impl.includes('_updateHistSearchCount(allRows.length, histData.length);'));
+// 0.7.47: the full list no longer counts tracks in hidden folders (test-hidden-folders-r86.js).
+check('the search count still reports the full list', impl.includes("_updateHistSearchCount(allRows.length, filterVal === 'hidden' ? histData.length : histData.filter(h => !histIsHidden(h)).length);"));
 check('a new search or filter starts again at the top', impl.includes("if (queryKey !== _histLastQueryKey) { _histLastQueryKey = queryKey; _histRenderLimit = HIST_PAGE; }"));
 check('adding a page keeps the rows already drawn (no full rewrite)', impl.includes('> FULL_REWRITE_THRESHOLD && !pagingGrow)'));
 check('rows revealed by scrolling don\'t flash as new downloads', impl.includes("if (!pagingGrow) fresh.classList.add('row-pulse');"));

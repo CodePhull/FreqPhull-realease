@@ -351,14 +351,18 @@ function attemptEngineRepair(brokenPackages, origin) {
       if (v0.numpy_abi_mismatch) slog('self-heal: numpy binary mismatch - reinstalling numpy, scipy and scikit-learn together');
     } catch {}
     const p = spawn('powershell', repairArgs, { windowsHide: true });
-    let sawError = null;
+    let sawError = null, sawLogTail = '', partial = '';
     p.stdout.on('data', d => {
-      for (const line of String(d).split('\n')) {
+      // Whole lines only: the error event (with its log tail) can arrive
+      // split across two chunks, and half a JSON line parses as nothing.
+      const lines = (partial + String(d)).split('\n');
+      partial = lines.pop();
+      for (const line of lines) {
         const t = line.trim();
         if (!t) continue;
         try {
           const ev = JSON.parse(t);
-          if (ev.type === 'error') sawError = ev.message || 'repair error';
+          if (ev.type === 'error') { sawError = ev.message || 'repair error'; sawLogTail = String(ev.log_tail || ''); }
         } catch {}
       }
     });
@@ -370,6 +374,8 @@ function attemptEngineRepair(brokenPackages, origin) {
     });
     p.on('close', async (code) => {
       _repairRunning = false;
+      // A last line with no newline after it.
+      try { const ev = JSON.parse(partial.trim()); if (ev.type === 'error') { sawError = ev.message || 'repair error'; sawLogTail = String(ev.log_tail || ''); } } catch {}
       if (code === 0 && !sawError) {
         // Re-verify before declaring success.
         const v = await verifyEngines();
@@ -440,8 +446,14 @@ function attemptEngineRepair(brokenPackages, origin) {
       }
       writeRepairState(brokenPackages, sawError || ('repair exited ' + code));
       broadcastEvent('engines-repair', { state: 'failed', error: sawError || ('exit ' + code) });
+      // 0.7.49 (ELECTRON-11): the script sends the end of its log, pip's
+      // own error included. It used to be dropped, so the report said only
+      // "Repair failed for: ..." and the cause had to be inferred.
+      const pipLines = sawLogTail.split('\n').filter((l) => /\[repair(-retry)?\]|ERROR|error:/i.test(l)).slice(-12);
+      for (const l of pipLines) slog('  ' + l.trim().slice(0, 300));
       report('selfheal.repair-failed', new Error('repair exit ' + code), {
         packages: brokenPackages, sawError: sawError || '(none)', origin,
+        pip_tail: pipLines.join('\n').slice(-1500) || '(none)',
       });
       resolve({ ok: false, reason: sawError || ('exit ' + code) });
     });
@@ -1045,6 +1057,14 @@ async function initDB() {
     try {
       db.run(`ALTER TABLE stockpile_folders ADD COLUMN smart_rules TEXT`);
     } catch (e) { /* column exists */ }
+    // Hidden folders (0.7.46: "hidden folders with tracks u dont want showing
+    // up in history but still want on ur pc"): tracks tagged into one are
+    // left out of the History list only - files, tags, Stockpile and the
+    // duplicate checks are untouched.
+    try {
+      db.run(`ALTER TABLE stockpile_folders ADD COLUMN hidden INTEGER DEFAULT 0`);
+      slog('DB migration: added stockpile_folders.hidden');
+    } catch (e) { /* column exists */ }
     try {
       db.run(`ALTER TABLE history ADD COLUMN analysis_json TEXT`);
     } catch (e) { /* column exists */ }
@@ -1225,15 +1245,113 @@ function dbRun(sql, params = []) {
 // ─── BEGIN SPAWN ENOENT REGEX ───
 const SPAWN_ENOENT_RE = /\bspawn\b[\s\S]*\b(?:ENOENT|EPERM|EACCES|UNKNOWN)\b/;
 // ─── END SPAWN ENOENT REGEX ───
+// Added to every "missing or blocked" message: the self-repair (SELF REPAIR)
+// is fetching a new copy, and a notification says when it is back.
+const SELF_REPAIR_NOTE = ' Freq.Phull is repairing this by itself - a notification will say when it is fixed, or what to do.';
+
+// ─── BEGIN PORTABLE RESCUE CORE ───
+// 0.7.48, Sentry ELECTRON-S/T (0.7.45 portable): the portable build runs
+// from Temp\<hash>\resources, and that folder can be emptied while the app
+// is running. Measured in one session's breadcrumbs: yt-dlp.exe worked at
+// 23:33, and at 23:47 yt-dlp.exe, extension\ and installer\setup-engines.ps1
+// were gone - everything except app.asar, the one file the running app
+// holds open - and downloads and engine setup failed from then on. (Round
+// 81 saw the same on 0.7.40.) Likely trigger, not proven: opening the
+// portable .exe a second time - the second copy exits at once (single-
+// instance lock) and its launcher deletes the shared extraction folder.
+// So on start, a portable build keeps a second name for each of those files
+// under userData\portable-files\<build>: a hard link (no extra disk space;
+// the data survives the Temp copy being deleted), or a copy of the small
+// files when a hard link is not possible. bin() and getResourcePath() use
+// it when the Temp copy is gone.
+const PORTABLE_RESCUE_FILES = [
+  'bin/yt-dlp.exe', 'bin/ffmpeg.exe', 'bin/ffprobe.exe',
+  'installer/setup-engines.ps1', 'stems.py', 'analyze.py', 'write_tags.py', 'fingerprint.py',
+  'mastering.py', '_phull_internal.py', 'verify_engines.py', 'key_model.pkl', 'manifest.sha256.json',
+];
+const PORTABLE_COPY_MAX = 50 * 1024 * 1024;   // no hard link: copy files up to this size (not ffmpeg/ffprobe)
+// Running from a folder inside Temp = the portable build.
+function isPortableRes(res, tmp) {
+  if (!res || !tmp) return false;
+  const a = path.resolve(String(res)).toLowerCase(), b = path.resolve(String(tmp)).toLowerCase();
+  return a.startsWith(b + path.sep);
+}
+// userData\portable-files\<the build's Temp folder name>
+function portableRescueDir(res, dataDir) {
+  return path.join(dataDir, 'portable-files', path.basename(path.dirname(path.resolve(res))));
+}
+// The files under root\rel, as paths relative to root.
+function listRelFiles(root, rel, fsx) {
+  const out = [];
+  let ents = [];
+  try { ents = fsx.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { return out; }
+  for (const e of ents) {
+    const r = path.join(rel, e.name);
+    if (e.isDirectory()) out.push(...listRelFiles(root, r, fsx)); else out.push(r);
+  }
+  return out;
+}
+// Link or copy every file into the rescue folder. Returns a summary.
+function rescuePortableFiles(res, rescueDir, fsx) {
+  fsx = fsx || fs;
+  const sum = { linked: 0, copied: 0, kept: 0, skipped: [], missing: [] };
+  const files = [...PORTABLE_RESCUE_FILES.map((f) => f.split('/').join(path.sep)), ...listRelFiles(res, 'extension', fsx)];
+  for (const rel of files) {
+    const src = path.join(res, rel), dest = path.join(rescueDir, rel);
+    let st;
+    try { st = fsx.statSync(src); } catch { sum.missing.push(rel); continue; }
+    try { const d = fsx.statSync(dest); if (d.size === st.size) { sum.kept++; continue; } fsx.unlinkSync(dest); } catch {}
+    try { fsx.mkdirSync(path.dirname(dest), { recursive: true }); } catch {}
+    try { fsx.linkSync(src, dest); sum.linked++; continue; } catch {}
+    if (st.size > PORTABLE_COPY_MAX) { sum.skipped.push(rel); continue; }
+    try { fsx.copyFileSync(src, dest); sum.copied++; } catch { sum.skipped.push(rel); }
+  }
+  return sum;
+}
+// ─── END PORTABLE RESCUE CORE ───
+const PORTABLE = isPortableRes(RES, os.tmpdir());
+const PORTABLE_RESCUE_DIR = PORTABLE ? portableRescueDir(RES, DATA) : null;
+if (PORTABLE) {
+  setImmediate(() => {
+    try {
+      const s = rescuePortableFiles(RES, PORTABLE_RESCUE_DIR);
+      slog('portable: kept a second copy of the app files in ' + PORTABLE_RESCUE_DIR + ' (' + s.linked + ' linked, ' + s.copied + ' copied, ' + s.kept + ' already there' +
+        (s.skipped.length ? ', not kept: ' + s.skipped.join(', ') : '') + (s.missing.length ? ', missing in Temp: ' + s.missing.join(', ') : '') + ')');
+      // Older builds' folders are no longer needed.
+      const parent = path.dirname(PORTABLE_RESCUE_DIR);
+      for (const d of fs.readdirSync(parent)) {
+        if (d !== path.basename(PORTABLE_RESCUE_DIR)) { try { fs.rmSync(path.join(parent, d), { recursive: true, force: true }); } catch {} }
+      }
+    } catch (e) { slog('portable: could not keep a second copy of the app files: ' + e.message); }
+  });
+}
 
 // ── Binary resolution ─────────────────────────────────────────────────────────
-function bin(name) {
+function binResolve(name) {
   // Round 82: an updated yt-dlp lives in <userData>in (see YTDLP UPDATE).
   if (name === 'yt-dlp') {
     const u = userYtdlpPath();
     if (u) return u;
   }
-  return binBundled(name);
+  // ffmpeg/ffprobe in <userData>\bin exist only because SELF REPAIR or the
+  // user put them there (the Repair center's last-resort fix) - usually
+  // because the bundled copy is gone or blocked - so they come first.
+  if (name === 'ffmpeg' || name === 'ffprobe') {
+    const u = path.join(DATA, 'bin', name + (process.platform === 'win32' ? '.exe' : ''));
+    if (fs.existsSync(u)) return u;
+  }
+  const b = binBundled(name);
+  if (path.isAbsolute(b) || !/^(yt-dlp|ffmpeg|ffprobe)$/.test(name)) return b;
+  // The bundled copy is gone: a copy the self-repair put in <userData>\bin
+  // (yt-dlp's updater uses the same folder).
+  const u = path.join(DATA, 'bin', name + (process.platform === 'win32' ? '.exe' : ''));
+  return fs.existsSync(u) ? u : b;
+}
+// The path to run. When no copy exists, asks SELF REPAIR to fetch one.
+function bin(name) {
+  const p = binResolve(name);
+  if (!path.isAbsolute(p) && /^(yt-dlp|ffmpeg|ffprobe)$/.test(name)) { try { scheduleSelfRepair(); } catch {} }
+  return p;
 }
 
 function binBundled(name) {
@@ -1263,6 +1381,8 @@ function binBundled(name) {
     path.join(__dirname, 'bin', name + exe),
     path.join(__dirname, 'bin', name),
     path.join(asarUnpacked, 'bin', name + exe),
+    // Portable build whose Temp folder was emptied (PORTABLE RESCUE CORE).
+    ...(PORTABLE_RESCUE_DIR ? [path.join(PORTABLE_RESCUE_DIR, 'bin', name + exe)] : []),
   ].filter((c) => !insideAsar(c));
   // ─── END BIN CANDIDATES ───
   // Log every candidate and whether it exists - invaluable when packaged builds misbehave
@@ -1316,10 +1436,17 @@ function pythonScriptOnDisk(name) {
 
 function getResourcePath(rel) {
   const asarUnpacked = __dirname.replace(/[\\/]app\.asar([\\/]|$)/, (m, tail) => '/app.asar.unpacked' + tail);
+  // Real files on disk first. A path inside app.asar comes last: Electron's
+  // fs reports an unpacked entry there as existing even after the unpacked
+  // file itself was deleted, and reading it then fails (ELECTRON-T:
+  // "copyfile ...app.asar.unpacked\installer\setup-engines.ps1 ENOENT").
+  const inAsar = /[\\/]app\.asar([\\/]|$)/.test(__dirname);
   const candidates = [
-    path.join(__dirname, rel),
+    ...(inAsar ? [] : [path.join(__dirname, rel)]),
     path.join(RES, rel),
     path.join(asarUnpacked, rel),
+    ...(PORTABLE_RESCUE_DIR ? [path.join(PORTABLE_RESCUE_DIR, rel)] : []),
+    ...(inAsar ? [path.join(__dirname, rel)] : []),
   ];
   for (const c of candidates) if (fs.existsSync(c)) return c;
   slog('getResourcePath(' + rel + ') NOT FOUND in: ' + candidates.join(' | '));
@@ -2118,7 +2245,14 @@ app.get('/events', (req, res) => {
 // Push an event to every connected client. `type` becomes the SSE event
 // name the client listens for; `data` is JSON-serialized. Safe to call
 // even with zero clients - it just no-ops.
+// History's change counter (0.7.47, "After a certain amount of time the
+// history stops refreshing"). Goes up on every 'history-changed', even with
+// no window listening, and travels with the event. The app also polls
+// GET /history/version, so a change whose event never arrived (a dead event
+// stream, a stuck refresh) is still picked up.
+var historyVersion = 0;   // var: broadcastEvent is hoisted and may run before this line
 function broadcastEvent(type, data) {
+  if (type === 'history-changed') { historyVersion++; data = Object.assign({}, data || {}, { version: historyVersion }); }
   if (!eventClients.size) return;
   const payload = 'event: ' + type + '\ndata: ' + JSON.stringify(data || {}) + '\n\n';
   for (const client of eventClients) {
@@ -2263,6 +2397,66 @@ app.get('/diag-bin', (_, res) => {
 // different player client. Private/members-only/age-gated wording is
 // excluded below so those keep their own (fatal, no-retry) handling.
 const YTDLP_AUTHWALL_RETRY_ARGS = ['--extractor-args', 'youtube:player_client=tv,android_vr,web_safari'];
+
+// ─── BEGIN DOWNLOAD CONVERT FALLBACK CORE ───
+// 0.7.45, Sentry ELECTRON-P/N: "ERROR: Postprocessing: Conversion failed!"
+// on one download (2.5 min instead of the usual ~9 s, never retried). yt-dlp
+// downloaded the audio and then its ffmpeg step failed - and yt-dlp prints
+// only that line, never ffmpeg's reason. The downloaded stream is still in
+// the staging folder (yt-dlp only deletes it after a successful
+// conversion), so the server converts it itself with the same bundled
+// ffmpeg: the download is saved instead of lost, and if this fails too,
+// ffmpeg's own reason is what gets shown and reported.
+// Same output as yt-dlp's -x --audio-format X --audio-quality 0 (plus the
+// WAV postprocessor args the download route passes).
+const DL_FALLBACK_CODEC = {
+  wav:  ['-c:a', 'pcm_s16le', '-ar', '44100'],
+  mp3:  ['-c:a', 'libmp3lame', '-q:a', '0'],
+  flac: ['-c:a', 'flac'],
+  aac:  ['-c:a', 'aac', '-b:a', '320k', '-f', 'adts'],
+  m4a:  ['-c:a', 'aac', '-b:a', '320k', '-movflags', '+faststart'],
+};
+function dlFallbackArgs(fmt, src, out) {
+  return ['-hide_banner', '-y', '-i', src, '-map', '0:a:0', '-vn', ...(DL_FALLBACK_CODEC[fmt] || []), out];
+}
+// The downloaded stream among the staging folder's files ([{name, size}]):
+// the largest media file, never a .part / .ytdl / .temp leftover, never a
+// file already in the target format (a half-written output of the failed
+// conversion), never metadata.
+function pickStagedSource(files, fmt) {
+  const ok = files.filter((f) => f.size > 0
+    && !/\.(part|ytdl|tmp|json|jpg|jpeg|png|webp|txt|description)$/i.test(f.name)
+    && !/\.temp\./i.test(f.name)
+    && path.extname(f.name).toLowerCase() !== '.' + fmt);
+  ok.sort((a, b) => b.size - a.size);
+  return ok.length ? ok[0].name : null;
+}
+// Convert the staged stream. Resolves { ok, output } or { ok:false, reason }.
+// fsMod/spawnFn are injectable for the test.
+function dlConvertFallback(stagingDir, fmt, ffmpegPath, fsMod, spawnFn) {
+  const fsx = fsMod || fs;
+  return new Promise((resolve) => {
+    let files = [];
+    try { files = fsx.readdirSync(stagingDir).map((n) => ({ name: n, size: (() => { try { return fsx.statSync(path.join(stagingDir, n)).size; } catch { return 0; } })() })); } catch {}
+    const srcName = pickStagedSource(files, fmt);
+    if (!srcName || !DL_FALLBACK_CODEC[fmt]) return resolve({ ok: false, reason: 'no downloaded audio was left to convert' });
+    const src = path.join(stagingDir, srcName);
+    const out = path.join(stagingDir, path.basename(srcName, path.extname(srcName)) + '.fp-fallback.' + fmt);
+    let errTail = '';
+    let p;
+    try { p = (spawnFn || spawn)(ffmpegPath, dlFallbackArgs(fmt, src, out), { windowsHide: true }); }
+    catch (e) { return resolve({ ok: false, reason: 'ffmpeg could not start: ' + e.message }); }
+    p.stderr.on('data', (d) => { errTail = (errTail + d.toString()).slice(-4000); });
+    p.on('error', (e) => resolve({ ok: false, reason: 'ffmpeg could not start: ' + e.message }));
+    p.on('close', (code) => {
+      let size = 0;
+      try { size = fsx.statSync(out).size; } catch {}
+      if (code === 0 && size > 0) return resolve({ ok: true, output: out, source: srcName });
+      resolve({ ok: false, reason: ffmpegFailureMessage(errTail, code), source: srcName });
+    });
+  });
+}
+// ─── END DOWNLOAD CONVERT FALLBACK CORE ───
 function classifyYtdlpError(stderr, code) {
   const s = stderr || '';
   const errLower = s.toLowerCase();
@@ -2280,6 +2474,8 @@ function classifyYtdlpError(stderr, code) {
   // Updating yt-dlp or dropping a VPN cannot fix that one, so it must not
   // be told it can. Both still get the one cheap retry.
   const isBotCheck = isAuthWall && /not a bot/i.test(errLower);
+  // yt-dlp downloaded the stream, then its ffmpeg step failed (ELECTRON-P).
+  const isConversionFailed = !isFatal && /postprocessing:.*conversion failed|error: ffmpeg/i.test(errLower);
 
   let msg, hint;
   if (is403) {
@@ -2324,11 +2520,16 @@ function classifyYtdlpError(stderr, code) {
   } else if (/age[- ]restrict|confirm your age/i.test(errLower)) {
     msg = 'This video is age-restricted.';
     hint = 'Sign-in cookies would be needed to get past this, and Freq.Phull doesn\'t support that yet.';
+  } else if (isConversionFailed) {
+    // Shown only when the server's own conversion of the downloaded stream
+    // failed too (DOWNLOAD CONVERT FALLBACK CORE); its reason is appended.
+    msg = 'The audio downloaded, but converting it failed.';
+    hint = 'Try again, or pick another format. If it keeps happening with this video, send a report from Settings.';
   } else {
     msg = s.trim() || ('yt-dlp failed' + (code !== undefined && code !== null ? ' with code ' + code : ''));
     hint = null;
   }
-  return { is403, isSigBroken, isFatal, isAuthWall, isBotCheck, msg, hint };
+  return { is403, isSigBroken, isFatal, isAuthWall, isBotCheck, isConversionFailed, msg, hint };
 }
 // ─── END YTDLP ERROR CLASSIFY ───
 
@@ -2451,10 +2652,11 @@ app.get('/info', async (req, res) => {
         });
     }
     if (SPAWN_ENOENT_RE.test(userMsg)) {
+      scheduleSelfRepair('yt-dlp');   // SELF REPAIR fetches a new copy
       userMsg = 'yt-dlp.exe is missing or blocked. ' +
                 'This is usually caused by Windows Defender / antivirus quarantining the bundled binary on first run. ' +
                 'Add the Freq.Phull install folder to your antivirus exclusions and restart the app, ' +
-                'or install yt-dlp system-wide.';
+                'or install yt-dlp system-wide.' + SELF_REPAIR_NOTE;
     } else {
       // Not a spawn/launch failure - it's yt-dlp itself reporting a real
       // problem with this URL (private/unavailable/geo-blocked/age-
@@ -2601,7 +2803,7 @@ app.get('/download', async (req, res) => {
   // download is saved even if nobody is listening (_dlFinishing), and what
   // yt-dlp says after OUR abort is logged, not reported or retried
   // (_dlAborted).
-  let _dlFinishing = false, _dlAborted = false;
+  let _dlFinishing = false, _dlAborted = false, _dlFallbackTried = false;   // _dlFallbackTried: see DOWNLOAD CONVERT FALLBACK CORE
   // ─── BEGIN DOWNLOAD DISCONNECT CORE ───
   // What a client leaving means for this download.
   function onDownloadClientGone(released, finishing) {
@@ -2768,11 +2970,32 @@ app.get('/download', async (req, res) => {
       return res.end();
     }
     if (outcome === 'finish') _dlFinishing = true;   // the file exists; from here a disconnect must not lose it
-    if (outcome === 'failed') {
+    // yt-dlp downloaded the stream but its conversion failed: convert the
+    // staged stream ourselves (DOWNLOAD CONVERT FALLBACK CORE). The file
+    // exists, so from here a disconnect must not lose it either.
+    let fallbackReason = null, recovered = false;
+    if (outcome === 'failed' && !_dlFallbackTried && classifyYtdlpError(stderr, code).isConversionFailed) {
+      _dlFallbackTried = true;
+      _dlFinishing = true;
+      sse('status', { message: 'Converting…' });
+      const fb = await dlConvertFallback(stagingDir, fmt, bin('ffmpeg'));
+      if (fb.ok) {
+        slog('download: yt-dlp conversion failed; converted ' + fb.source + ' ourselves -> ' + path.basename(fb.output));
+        printedPath = fb.output;
+        destPath = null;
+        recovered = true;
+      } else {
+        fallbackReason = fb.reason;
+        _dlFinishing = false;
+        slog('download: yt-dlp conversion failed and so did ours (' + (fb.source || 'no source') + '): ' + fb.reason);
+      }
+    }
+    if (outcome === 'failed' && !recovered) {
       // classify the failure and decide whether to retry (Round 56:
       // shares classifyYtdlpError() with /info instead of keeping a
       // second, driftable copy of the same regex set here).
       const classified = classifyYtdlpError(stderr, code);
+      if (fallbackReason) classified.msg += ' (' + fallbackReason + ')';
       const { is403, isSigBroken, isFatal } = classified;
 
       // Retry once with Android client for 403 / sig errors, but not for
@@ -2816,6 +3039,7 @@ app.get('/download', async (req, res) => {
           source: /^chrome-extension:/i.test(req.headers.origin || '') ? 'extension' : 'app',
           urlKind: /[?&]list=/.test(url) ? 'video-in-playlist' : 'video',
           stderrTail: stderr.trim().slice(-500) || '(empty)',
+          ...(fallbackReason ? { fallbackConversion: fallbackReason } : {}),
         });
       res.locals.sentryReported = true;
       sse('error', { message: msg, hint, code: 'download_failed', raw: stderr.trim().slice(-500) });
@@ -2927,6 +3151,7 @@ app.get('/download', async (req, res) => {
     slog('yt-dlp spawn error: ' + e.message);
     let userMsg = 'Cannot start yt-dlp: ' + e.message;
     if (SPAWN_ENOENT_RE.test(e.message || '')) {
+      scheduleSelfRepair('yt-dlp');   // SELF REPAIR fetches a new copy
       // Two common causes: (1) antivirus quarantined yt-dlp.exe, OR
       // (2) the user (or Windows Storage Sense / a cleaner tool) wiped
       // Windows Temp, which is where portable builds unpack their
@@ -2935,7 +3160,7 @@ app.get('/download', async (req, res) => {
       userMsg = 'yt-dlp.exe could not be found. Most likely causes:\n' +
                 '• Windows Temp was cleared (e.g. CCleaner, Storage Sense, or "del Temp"). Portable builds re-extract on launch, so close Freq.Phull completely (check Task Manager) and reopen.\n' +
                 '• Windows Defender / antivirus quarantined the bundled binary. Add the Freq.Phull install folder to your antivirus exclusions and restart.\n' +
-                '• Installing the NSIS version (not portable) puts binaries in C:\\Program Files where Temp-cleaners cannot touch them.';
+                '• Installing the NSIS version (not portable) puts binaries in C:\\Program Files where Temp-cleaners cannot touch them.' + SELF_REPAIR_NOTE;
     }
     sse('error', { message: userMsg });
     res.end();
@@ -3326,6 +3551,10 @@ const HISTORY_LIST_COLUMNS =
   'id, title, channel, youtube_url, file_path, format, duration, ' +
   'bpm, key_note, key_mode, thumbnail, notes, user_notes, created_at, ' +
   'is_favorite, stockpile_committed, buy_url';
+// 1 when the track is tagged into a hidden folder (see stockpile_folders.hidden).
+const HISTORY_HIDDEN_EXPR =
+  '(SELECT CASE WHEN EXISTS (SELECT 1 FROM stockpile_tags t JOIN stockpile_folders f ON f.id = t.folder_id ' +
+  'WHERE t.history_id = history.id AND COALESCE(f.hidden, 0) = 1) THEN 1 ELSE 0 END) AS hidden';
 
 app.get('/history', (req, res) => {
   const rawLimit = req.query && req.query.limit;
@@ -3336,8 +3565,33 @@ app.get('/history', (req, res) => {
   // rows from before this column existed, which read back as NULL, not
   // 0. Every other route (fingerprinting, matching, storage breakdown,
   // by-id lookups) is untouched - only this user-facing list is filtered.
-  res.json(dbAll('SELECT ' + HISTORY_LIST_COLUMNS +
+  // hidden: the track is tagged into a hidden folder. Sent, not filtered
+  // here: the app shows these under History's "Hidden folders" filter.
+  res.json(dbAll('SELECT ' + HISTORY_LIST_COLUMNS + ', ' + HISTORY_HIDDEN_EXPR +
     ' FROM history WHERE COALESCE(discovered_unlisted,0)=0 ORDER BY created_at DESC LIMIT ' + limit));
+});
+
+// History's change counter (see broadcastEvent). Cheap: no database read.
+// `boot` changes when the server restarts, so a restarted server (counter
+// back at 0) is never mistaken for "nothing changed".
+const HISTORY_BOOT_ID = Date.now().toString(36);
+app.get('/history/version', (req, res) => {
+  res.json({ version: historyVersion, boot: HISTORY_BOOT_ID });
+});
+
+// Hide a folder's tracks from History, or show them again. Body: { hidden }.
+app.post('/stockpile/folders/:id/hidden', (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id) return res.status(400).json({ error: 'Bad id' });
+  const hidden = req.body && req.body.hidden ? 1 : 0;
+  const f = dbAll('SELECT id, name FROM stockpile_folders WHERE id=?', [id])[0];
+  if (!f) return res.status(404).json({ error: 'Folder not found' });
+  dbRun('UPDATE stockpile_folders SET hidden=? WHERE id=?', [hidden, id]);
+  saveDB();
+  const n = dbAll('SELECT COUNT(DISTINCT history_id) AS n FROM stockpile_tags WHERE folder_id=?', [id])[0];
+  slog('stockpile: folder "' + f.name + '" ' + (hidden ? 'hidden from' : 'shown in') + ' History (' + (n ? n.n : 0) + ' tracks)');
+  broadcastEvent('history-changed', { reason: 'folder-hidden', folderId: id });
+  res.json({ ok: true, hidden: !!hidden, tracks: n ? n.n : 0 });
 });
 
 // Full row for one track, including the heavy text columns. Used when a
@@ -3930,7 +4184,7 @@ app.get('/stockpile/folders', (_, res) => {
   try {
     const rows = dbAll(`
       SELECT f.id, f.name, f.description, f.artist_seeds, f.mood_centroid,
-             f.color, f.created_at,
+             f.color, f.created_at, COALESCE(f.hidden, 0) AS hidden,
              COALESCE((SELECT COUNT(*) FROM stockpile_tags t WHERE t.folder_id = f.id), 0) AS track_count
       FROM stockpile_folders f
       ORDER BY f.name COLLATE NOCASE
@@ -6904,6 +7158,261 @@ setTimeout(() => { ensureDeno(); }, 20000);
 setInterval(() => checkAndUpdateYtdlp(false), 24 * 3600 * 1000);
 
 // ══════════════════════════════════════════════════════════════════════
+// SELF REPAIR (0.7.49: "Make sure everything has a gateway that fixes it
+// themselves" + "pop a notification to tell people what to do ... and
+// clearly lead them to something")
+// ══════════════════════════════════════════════════════════════════════
+// Finds what would stop the app working and fixes what it can by itself:
+//   yt-dlp missing          -> downloaded again (the yt-dlp updater, checksum checked)
+//   ffmpeg/ffprobe missing  -> downloaded again (BtbN build, checksum checked)
+//   YouTube helper missing  -> Deno installed again (ensureDeno)
+// and, for what only the user can fix, says what to do and opens the place:
+//   a tool removed again right after a repair -> antivirus: Windows Security
+//   the drive almost full                     -> Windows Storage settings
+// Every step is sent to the app as a 'self-repair' event, which the app
+// shows as a notification with a button (see SELF REPAIR in app.js).
+// The AI engines already repair themselves (attemptEngineRepair /
+// 'engines-repair'), and setup is offered when they are missing.
+// ─── BEGIN SELF REPAIR CORE ───
+const SELF_REPAIR_TOOLS = ['yt-dlp', 'ffmpeg', 'ffprobe'];
+const DISK_LOW_GB = 1;                  // below this, downloads and analysis start failing
+const REMOVED_AGAIN_MS = 24 * 3600e3;   // a tool gone again this soon after a repair = antivirus
+// What is wrong, from what was checked. s: { present: {tool: bool}, freeGb,
+// repairedAt: {tool: ms}, now, jsRuntimeOk, spawnFailed: [tool] }.
+// Returns [{ id, tool?, auto }].
+function selfRepairProblems(s) {
+  const out = [];
+  for (const t of SELF_REPAIR_TOOLS) {
+    if (s.present && s.present[t] !== false) continue;
+    const again = s.repairedAt && s.repairedAt[t] && (s.now - s.repairedAt[t]) < REMOVED_AGAIN_MS;
+    out.push(again ? { id: 'antivirus', tool: t, auto: false } : { id: 'tool-missing', tool: t, auto: true });
+  }
+  // Present but would not start ("spawn ... ENOENT/EPERM" on a file that
+  // exists): something blocks it - antivirus, almost always.
+  for (const t of (s.spawnFailed || [])) {
+    if (SELF_REPAIR_TOOLS.includes(t) && !out.some((p) => p.tool === t)) out.push({ id: 'antivirus', tool: t, auto: false });
+  }
+  if (s.jsRuntimeOk === false) out.push({ id: 'js-runtime', auto: true });
+  if (typeof s.freeGb === 'number' && s.freeGb < DISK_LOW_GB) out.push({ id: 'disk-low', auto: false, freeGb: Math.round(s.freeGb * 10) / 10 });
+  return out;
+}
+// The Windows pages a notification may open: fixed, never from a request.
+const WINDOWS_PAGES = { storage: 'ms-settings:storagesense', security: 'windowsdefender://threat' };
+// The ffmpeg build and its checksum list among a release's assets.
+function pickFfmpegAssets(assets) {
+  const list = Array.isArray(assets) ? assets : [];
+  return {
+    zip: list.find((a) => a && a.name === 'ffmpeg-master-latest-win64-gpl.zip') || null,
+    sums: list.find((a) => a && a.name === 'checksums.sha256') || null,
+  };
+}
+// ─── END SELF REPAIR CORE ───
+
+const USER_TOOL = (name) => path.join(USER_BIN, name + (process.platform === 'win32' ? '.exe' : ''));
+const _selfRepairRunning = new Set();
+const _selfRepairAt = {};               // tool -> when we last put it back
+const _selfRepairAdvised = new Set();   // advice already shown this session
+// binResolve, not bin: checking must never schedule another check.
+function toolPresent(name) {
+  try { const p = binResolve(name); return path.isAbsolute(p) && fs.existsSync(p); } catch { return false; }
+}
+const SELF_REPAIR_RETRY_MS = 10 * 60e3;   // a failed automatic repair waits this long before trying again
+const _selfRepairFailedAt = {};
+function freeGbOf(dir) {
+  try { const s = fs.statfsSync(dir); return (s.bavail * s.bsize) / 1073741824; } catch { return null; }
+}
+
+// ffmpeg + ffprobe from BtbN's Windows build into <userData>\bin, checked
+// against the published SHA-256. About 196 MB.
+async function repairFfmpeg(progress) {
+  if (process.platform !== 'win32') throw new Error('automatic ffmpeg repair is Windows-only');
+  const rel = await fetch('https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest', { headers: { 'User-Agent': 'freqphull-repair' } }).then((r) => r.json());
+  const { zip, sums } = pickFfmpegAssets(rel && rel.assets);
+  if (!zip || !sums) throw new Error('the ffmpeg download was not found');
+  const expected = checksumFor(await fetch(sums.browser_download_url, { headers: { 'User-Agent': 'freqphull-repair' } }).then((r) => r.text()), zip.name);
+  if (!expected) throw new Error('no published checksum for ' + zip.name);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'freqphull-ffmpeg-'));
+  try {
+    const zipPath = path.join(work, zip.name);
+    const resp = await fetch(zip.browser_download_url, { headers: { 'User-Agent': 'freqphull-repair' } });
+    if (!resp.ok || !resp.body) throw new Error('download failed (HTTP ' + resp.status + ')');
+    const total = Number(resp.headers.get('content-length')) || zip.size || 0;
+    const out = fs.createWriteStream(zipPath);
+    const hash = require('crypto').createHash('sha256');
+    let got = 0, lastPct = -10;
+    for await (const chunk of resp.body) {
+      const b = Buffer.from(chunk);
+      hash.update(b); got += b.length;
+      if (!out.write(b)) await new Promise((r) => out.once('drain', r));
+      const pct = total ? Math.floor(100 * got / total) : 0;
+      if (pct >= lastPct + 10) { lastPct = pct; try { progress(pct); } catch {} }
+    }
+    await new Promise((r, j) => out.end((e) => (e ? j(e) : r())));
+    if (hash.digest('hex') !== expected) throw new Error('checksum mismatch - download discarded');
+    // Windows 10+ ships tar.exe (bsdtar), which reads zip files. By full
+    // path: a bare 'tar.exe' can be Git's GNU tar from PATH, which cannot
+    // (measured: exit 2 on the same zip; System32's: exit 0).
+    await run(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', zipPath, '-C', work], 180000);
+    const found = {};
+    (function walk(d) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (/^ff(mpeg|probe)\.exe$/i.test(e.name)) found[e.name.toLowerCase()] = p; } })(work);
+    if (!found['ffmpeg.exe'] || !found['ffprobe.exe']) throw new Error('ffmpeg.exe / ffprobe.exe not in the download');
+    fs.mkdirSync(USER_BIN, { recursive: true });
+    for (const n of ['ffmpeg', 'ffprobe']) {
+      const dest = USER_TOOL(n);
+      fs.copyFileSync(found[n + '.exe'], dest + '.new');
+      try { fs.rmSync(dest, { force: true }); } catch {}
+      fs.renameSync(dest + '.new', dest);
+    }
+  } finally {
+    try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
+  }
+}
+
+async function runSelfRepair(p, origin) {
+  const key = p.id + ':' + (p.tool || '');
+  if (_selfRepairRunning.has(key)) return;
+  if (origin !== 'manual' && _selfRepairFailedAt[key] && Date.now() - _selfRepairFailedAt[key] < SELF_REPAIR_RETRY_MS) return;
+  const send = (state, extra) => broadcastEvent('self-repair', Object.assign({ id: p.id, tool: p.tool || null, state, origin }, extra || {}));
+  if (!p.auto) {
+    if (_selfRepairAdvised.has(key) && origin !== 'manual') return;
+    _selfRepairAdvised.add(key);
+    slog('self-repair: ' + p.id + (p.tool ? ' (' + p.tool + ')' : '') + ' - asking the user');
+    send('advice', { freeGb: p.freeGb, page: p.id === 'disk-low' ? 'storage' : 'security' });
+    return;
+  }
+  _selfRepairRunning.add(key);
+  slog('self-repair: ' + p.id + (p.tool ? ' (' + p.tool + ')' : '') + ' - fixing (' + origin + ')');
+  send('start');
+  try {
+    if ((p.id === 'tool-missing' || p.id === 'tool-blocked') && p.tool === 'yt-dlp') {
+      const st = await checkAndUpdateYtdlp(true);
+      if (!fs.existsSync(USER_YTDLP)) throw new Error(String(st.lastResult || 'download failed'));
+      _userYtdlpPreferred = true;
+    } else if (p.id === 'tool-missing' || p.id === 'tool-blocked') {
+      await repairFfmpeg((pct) => send('progress', { pct }));
+    } else if (p.id === 'js-runtime') {
+      const st = await ensureDeno();
+      if (!st || st.status !== 'ok') throw new Error((st && st.error) || 'the YouTube helper could not be installed');
+    }
+    if (p.tool) {
+      if (!toolPresent(p.tool)) throw new Error(p.tool + ' is still missing after the repair');
+      _selfRepairAt[p.tool] = Date.now();
+    }
+    delete _selfRepairFailedAt[key];
+    if (p.tool) { delete _toolBlockedAt[p.tool]; if (p.tool === 'ffmpeg') delete _toolBlockedAt.ffprobe; }
+    slog('self-repair: ' + p.id + (p.tool ? ' (' + p.tool + ')' : '') + ' - fixed');
+    send('done');
+  } catch (e) {
+    slog('self-repair: ' + p.id + (p.tool ? ' (' + p.tool + ')' : '') + ' - failed: ' + e.message);
+    _selfRepairFailedAt[key] = Date.now();
+    report('self-repair.failed', e, { problem: p.id, tool: p.tool || null, origin });
+    send('failed', { error: String(e.message || e).slice(0, 200) });
+  } finally {
+    _selfRepairRunning.delete(key);
+  }
+}
+
+function currentProblems() {
+  const present = {};
+  for (const t of SELF_REPAIR_TOOLS) present[t] = toolPresent(t);
+  return selfRepairProblems({
+    present, now: Date.now(), repairedAt: _selfRepairAt,
+    freeGb: freeGbOf(DATA),
+    // 'downloading' is ensureDeno() at work: not a problem, and a repair
+    // then would only see it busy and report a failure.
+    jsRuntimeOk: (jsRuntimeState.status === 'unknown' || jsRuntimeState.status === 'downloading') ? undefined : jsRuntimeState.status === 'ok',
+    // the same one-hour record the Repair center shows as "blocked"
+    spawnFailed: SELF_REPAIR_TOOLS.filter(toolBlockedRecently),
+  });
+}
+// Check everything and repair what can be. ffmpeg and ffprobe come in one
+// download, so a missing pair is one repair.
+let _selfRepairTimer = null;
+async function selfRepairCheck(origin) {
+  // Repair now / Try again on a tool the antivirus took or blocks: the user
+  // has had the chance to allow it, so fetch a fresh copy instead of
+  // repeating the advice ('tool-blocked' = it exists but will not start).
+  const problems = currentProblems().map((p) => (origin === 'manual' && p.id === 'antivirus' && p.tool)
+    ? { id: toolPresent(p.tool) ? 'tool-blocked' : 'tool-missing', tool: p.tool, auto: true } : p);
+  let ffmpegQueued = false;
+  for (const p of problems) {
+    if ((p.id === 'tool-missing' || p.id === 'tool-blocked') && (p.tool === 'ffmpeg' || p.tool === 'ffprobe')) {
+      if (ffmpegQueued) continue;
+      ffmpegQueued = true;
+      p.tool = 'ffmpeg';
+    }
+    runSelfRepair(p, origin);   // not awaited: they run side by side, each reports its own progress
+  }
+  return problems;
+}
+// A tool just turned out to be missing (bin() fell back to PATH), or would
+// not start (tool given: "spawn ... ENOENT" at a call site).
+const _toolBlockedAt = {};   // tool -> { at, path } of the copy that existed but would not start
+const TOOL_BLOCKED_MS = 3600e3;   // cleared sooner by a successful repair
+// Only that same file counts: a new copy (repaired, or put in the tools
+// folder by hand) is not "blocked" until it fails itself.
+function toolBlockedRecently(name) {
+  const b = _toolBlockedAt[name];
+  if (!b || Date.now() - b.at >= TOOL_BLOCKED_MS) return false;
+  try { return binResolve(name) === b.path; } catch { return false; }
+}
+function scheduleSelfRepair(failedTool) {
+  if (failedTool) { let p = null; try { p = binResolve(failedTool); } catch {} _toolBlockedAt[failedTool] = { at: Date.now(), path: p }; }
+  if (_selfRepairTimer) return;
+  _selfRepairTimer = setTimeout(() => { _selfRepairTimer = null; selfRepairCheck('missing'); }, 1500);
+}
+
+// Everything the Repair center (app.js REPAIR CENTER) shows: each tool
+// with where it comes from, disk space, the YouTube helper, the AI engines.
+function toolStatus(name) {
+  const p = binResolve(name);
+  const ok = path.isAbsolute(p) && fs.existsSync(p);
+  const blocked = ok && toolBlockedRecently(name);
+  const running = [..._selfRepairRunning].some((k) => k.endsWith(':' + name) || (name === 'ffprobe' && k.endsWith(':ffmpeg')));
+  const source = !ok ? 'none'
+    : p.startsWith(USER_BIN) ? 'repaired'
+    : (PORTABLE_RESCUE_DIR && p.startsWith(PORTABLE_RESCUE_DIR)) ? 'rescued' : 'bundled';
+  return { state: running ? 'repairing' : !ok ? 'missing' : blocked ? 'blocked' : 'ok', source, path: ok ? p : null };
+}
+app.get('/repair/status', (req, res) => {
+  const tools = {};
+  for (const t of SELF_REPAIR_TOOLS) tools[t] = toolStatus(t);
+  const v = _lastVerifyResult;
+  const gb = freeGbOf(DATA);
+  res.json({
+    problems: currentProblems(), running: [..._selfRepairRunning],
+    tools,
+    freeGb: gb == null ? null : Math.round(gb * 10) / 10,
+    jsRuntime: jsRuntimeState.status,
+    portable: !!PORTABLE,
+    engines: { installed: !!enginesReady(), ok: v ? !!v.ok : null, broken: v ? (v.broken_packages || []) : [] },
+    appFolder: path.dirname(RES), toolsFolder: USER_BIN,
+    version: _serverVersion,
+  });
+});
+// "Repair everything" (Settings) and the notifications' "Try again".
+app.post('/repair/run', async (req, res) => {
+  _selfRepairAdvised.clear();
+  const problems = await selfRepairCheck('manual');
+  res.json({ ok: true, problems });
+});
+// Open a Windows page a notification points to. Only the fixed pages above.
+app.post('/repair/open', (req, res) => {
+  const page = req.body && req.body.page;
+  // Folders the Repair center shows: fixed paths, never from the request.
+  const folder = page === 'tools-folder' ? USER_BIN : page === 'app-folder' ? path.dirname(RES) : null;
+  if (folder) {
+    try { fs.mkdirSync(folder, { recursive: true }); spawn('explorer.exe', [folder], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch (e) { return res.status(500).json({ error: e.message }); }
+    return res.json({ ok: true });
+  }
+  const target = WINDOWS_PAGES[page];
+  if (!target || process.platform !== 'win32') return res.status(400).json({ error: 'Unknown page' });
+  try { spawn('explorer.exe', [target], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch (e) { return res.status(500).json({ error: e.message }); }
+  res.json({ ok: true });
+});
+setTimeout(() => { selfRepairCheck('startup').catch(() => {}); }, 30000);
+
+// ══════════════════════════════════════════════════════════════════════
 // FIND SIMILAR (0.1.1)
 // ══════════════════════════════════════════════════════════════════════
 // "More like this" for any track. Reuses the data we already collect:
@@ -7626,10 +8135,11 @@ app.get('/analyze', async (req, res) => {
     const errText = e.message || '';
     let userMsg;
     if (SPAWN_ENOENT_RE.test(errText)) {
+      scheduleSelfRepair('ffmpeg');   // SELF REPAIR fetches a new copy
       userMsg = 'ffmpeg.exe is missing or blocked. ' +
                 'This is usually caused by Windows Defender / antivirus quarantining the bundled binary on first run. ' +
                 'Add the Freq.Phull install folder to your antivirus exclusions and restart the app, ' +
-                'or install ffmpeg system-wide.';
+                'or install ffmpeg system-wide.' + SELF_REPAIR_NOTE;
     } else if (/Invalid data found when processing input/i.test(errText)) {
       userMsg = 'This file could not be decoded. It may be corrupt or ' +
                 'incomplete despite its extension. Try re-downloading it, ' +
@@ -7785,8 +8295,9 @@ app.post('/convert-wav-upload', upload.single('audio'), async (req, res) => {
     slog('convert-wav-upload error: ' + e.message);
     let userMsg = e.message;
     if (SPAWN_ENOENT_RE.test(e.message || '')) {
+      scheduleSelfRepair('ffmpeg');   // SELF REPAIR fetches a new copy
       userMsg = 'ffmpeg.exe is missing or blocked. ' +
-                'Antivirus may have quarantined it. Add Freq.Phull to exclusions and restart.';
+                'Antivirus may have quarantined it. Add Freq.Phull to exclusions and restart.' + SELF_REPAIR_NOTE;
     }
     res.status(500).json({ error: userMsg });
   }
@@ -8082,7 +8593,7 @@ app.post('/convert', async (req, res) => {
       if (cancelled) break;
       failed++;
       let msg = e.message || String(e);
-      if (SPAWN_ENOENT_RE.test(msg)) msg = 'ffmpeg.exe is missing or blocked - antivirus may have quarantined it.';
+      if (SPAWN_ENOENT_RE.test(msg)) { scheduleSelfRepair('ffmpeg'); msg = 'ffmpeg.exe is missing or blocked - antivirus may have quarantined it.' + SELF_REPAIR_NOTE; }
       else if (/matches no streams/i.test(msg)) msg = 'This file has no audio track.';
       slog('convert: failed ' + input + ': ' + msg);
       send({ type: 'error', i, message: msg });
@@ -8150,10 +8661,11 @@ app.get('/convert-wav', async (req, res) => {
     const errText = e.message || '';
     let userMsg;
     if (SPAWN_ENOENT_RE.test(errText)) {
+      scheduleSelfRepair('ffmpeg');   // SELF REPAIR fetches a new copy
       userMsg = 'ffmpeg.exe could not be found. Most likely causes:\n' +
                 '• Windows Temp was cleared (CCleaner, Storage Sense, "del Temp"). Portable builds re-extract on launch, so close Freq.Phull completely (check Task Manager) and reopen.\n' +
                 '• Windows Defender / antivirus quarantined the bundled binary. Add the install folder to exclusions and restart.\n' +
-                '• Last resort: install ffmpeg system-wide and restart the app.';
+                '• Last resort: install ffmpeg system-wide and restart the app.' + SELF_REPAIR_NOTE;
     } else if (/Invalid data found when processing input/i.test(errText)) {
       // The file opened but ffmpeg couldn't decode it. The .wav extension
       // is misleading - the file is corrupt, truncated, or not actually
@@ -9376,6 +9888,15 @@ app.get('/engines-status', (_, res) => {
 //     so the renderer can poll it as a fallback.
 //   - /setup-cancel explicitly kills the running setup if the user wants out.
 let setupProc = null;
+let setupCancelledByUser = false;   // set by /setup-cancel, cleared when a setup starts
+// ─── BEGIN SETUP REPORT FILTER CORE ───
+// Why a failed setup is not sent to Sentry, or null to send it.
+function setupSkipReport(cancelled, logTail) {
+  if (cancelled) return 'cancelled by the user';
+  if (/FATAL: Not enough free disk space/i.test(String(logTail || ''))) return 'not enough free disk space';
+  return null;
+}
+// ─── END SETUP REPORT FILTER CORE ───
 let setupState = {
   events: [],   // {type: 'progress'|'done'|'error', data: {...}}
   startedAt: null,
@@ -9449,6 +9970,7 @@ app.get('/setup-engines', (req, res) => {
   // Run with stdio piped so we can capture output. detached: true on Windows
   // doesn't fully detach but does allow the process to outlive its parent
   // request - which is what we want.
+  setupCancelledByUser = false;
   setupProc = spawn('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
     '-File', scriptPath,
@@ -9527,8 +10049,12 @@ app.get('/setup-engines', (req, res) => {
       }
       // Soft-report with the log tail attached, since the ps1 logs to
       // file rather than stderr. PII scrubbing happens in sentry-init's
-      // beforeSend.
-      report('setup.failed', new Error('setup-engines exit ' + code), {
+      // beforeSend. Not reported (0.7.48, Sentry ELECTRON-R): the user
+      // pressed Cancel, or the PC's own state stopped it (disk full) - the
+      // user is told either way; neither is a fault to fix.
+      const skipReason = setupSkipReport(setupCancelledByUser, setupLogTail);
+      if (skipReason) slog('setup-engines: not reported (' + skipReason + ')');
+      else report('setup.failed', new Error('setup-engines exit ' + code), {
         exitCode: code,
         stderrTail: stderrBuf.slice(-5).join(' | ').slice(-400) || '(empty)',
         setupLogTail: (setupLogTail || '(log file not found)').slice(-1800),
@@ -9616,6 +10142,8 @@ function killSetupProcessTree(proc) {
 }
 
 app.post('/setup-cancel', (_, res) => {
+  if (setupProc) setupCancelledByUser = true;   // its exit code 1 is the user's Cancel, not a failure
+  slog('setup-engines: cancelled by the user');
   if (setupProc) {
     killSetupProcessTree(setupProc);
     setupProc = null;

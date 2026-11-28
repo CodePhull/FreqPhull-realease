@@ -1930,7 +1930,261 @@ function confirmModal({ title, message, detail, okLabel, cancelLabel, danger } =
   });
 }
 
-function showAppNotification(msg, type, onClick, durationMs) {
+// ─── BEGIN SELF REPAIR NOTICE CORE ───
+// One 'self-repair' event (server.js SELF REPAIR) -> the notification:
+// { text, type, ms (0 = stays until closed), action, label }. action is
+// what the button does: 'retry' (repair again), 'security' (Windows
+// Security), 'storage' (Windows Storage settings) or null.
+function selfRepairNotice(d, tr) {
+  const tool = d && d.tool ? String(d.tool) : '';
+  // Replacement functions, so a '$&' in an error message is not expanded.
+  const fill = (k) => String(tr(k) || k).replace('{tool}', () => tool)
+    .replace('{gb}', () => (d && d.freeGb != null ? String(d.freeGb).replace('.', tr('srDecimal') || '.') : '?'))
+    .replace('{error}', () => (d && d.error ? String(d.error) : ''));
+  const st = d && d.state, id = d && d.id;
+  if (st === 'start') return { text: fill(id === 'js-runtime' ? 'srStartJs' : id === 'tool-blocked' ? 'srStartBlocked' : tool === 'ffmpeg' ? 'srStartFfmpeg' : 'srStartTool'), type: 'info', ms: 8000, action: null, label: null };
+  if (st === 'done') return { text: fill(id === 'js-runtime' ? 'srDoneJs' : 'srDoneTool'), type: 'done', ms: 9000, action: null, label: null };
+  if (st === 'failed') return { text: fill(id === 'js-runtime' ? 'srFailedJs' : 'srFailedTool'), type: 'err', ms: 0, action: 'retry', label: fill('srBtnRetry') };
+  if (st === 'advice' && id === 'disk-low') return { text: fill('srDiskLow'), type: 'warn', ms: 0, action: 'storage', label: fill('srBtnStorage') };
+  if (st === 'advice' && id === 'antivirus') return { text: fill('srAntivirus'), type: 'warn', ms: 0, action: 'security', label: fill('srBtnSecurity') };
+  return null;   // 'progress' and anything unknown: no toast
+}
+// ─── END SELF REPAIR NOTICE CORE ───
+// Settings > Maintenance > Repair everything, and "Try again" on a failed repair.
+function runSelfRepairNow(btn) {
+  if (btn) btn.disabled = true;
+  return fetch(API + '/repair/run', { method: 'POST' }).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then((j) => {
+    if (!j || !Array.isArray(j.problems) || j.problems.length === 0) showAppNotification(t('srNothing'), 'done', null, 6000);
+  }).catch(() => showAppNotification(t('srRunFailed'), 'err', null, 8000))
+    .finally(() => { if (btn) btn.disabled = false; });
+}
+function showSelfRepairNotice(d) {
+  // An open Repair center follows along (repairing -> fixed / failed).
+  const rcOpen = document.getElementById('repair-center-modal');
+  if (rcOpen && rcOpen.style.display !== 'none' && d && (d.state === 'start' || d.state === 'done' || d.state === 'failed')) renderRepairCenter();
+  const n = selfRepairNotice(d, t);
+  if (!n) return;
+  let onClick = null;
+  if (n.action === 'retry') onClick = () => runSelfRepairNow(null);
+  else if (n.action) onClick = () => {
+    fetch(API + '/repair/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page: n.action }) })
+      .then((r) => { if (!r.ok) throw new Error('open failed'); })
+      .catch(() => showAppNotification(t(n.action === 'storage' ? 'srOpenStorageManual' : 'srOpenSecurityManual'), 'warn', null, 0));
+  };
+  // The fix itself, plus the Repair center with every other way out.
+  const buttons = onClick ? [{ label: n.label, fn: onClick }, { label: t('srBtnAllFixes'), fn: openRepairCenter }] : null;
+  showAppNotification(n.text, n.type, onClick, n.ms, buttons);
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// REPAIR CENTER (0.7.49: "make sure every fix is all in the app with extra
+// solutions"). Every check in one place, each problem with several fixes
+// in order - the automatic one first, then what the user can do - and a
+// button for each step. Opened from Settings > Maintenance and from the
+// "All fixes" button on every repair notification.
+// ══════════════════════════════════════════════════════════════════════
+// ─── BEGIN REPAIR CENTER CORE ───
+// Fixed pages only: the model never builds a link from the status.
+const RC_PAGES = {
+  'page-yt-dlp': 'https://github.com/yt-dlp/yt-dlp/releases/latest',
+  'page-ffmpeg': 'https://github.com/BtbN/FFmpeg-Builds/releases/latest',
+  'page-deno': 'https://deno.com/',
+  'installer': 'https://github.com/CodePhull/FreqPhull-realease/releases/latest',
+};
+// st: GET /repair/status. Returns { items: [{ id, title, state: 'ok' |
+// 'problem' | 'busy' | 'info', detail, fixes: [{ text, buttons: [{ label,
+// action }] }] }], problems }.
+function repairCenterModel(st, tr) {
+  const T = (k, v) => { let x = String(tr(k) || k); for (const n in (v || {})) x = x.split('{' + n + '}').join(String(v[n])); return x; };
+  const num = (n) => String(n).replace('.', tr('srDecimal') || '.');   // 0.4 GB / 0,4 Go
+  const B = (k, action) => ({ label: T(k), action });
+  const items = [];
+  const tools = (st && st.tools) || {};
+  const fixRepair = (k) => ({ text: T(k || 'rcFixRepair'), buttons: [B('rcBtnRepair', 'repair')] });
+  const fixQuarantine = { text: T('rcFixQuarantine'), buttons: [B('srBtnSecurity', 'security')] };
+  const fixExclude = { text: T('rcFixExclude'), buttons: [B('rcBtnAppFolder', 'app-folder'), B('rcBtnToolsFolder', 'tools-folder')] };
+  for (const name of ['yt-dlp', 'ffmpeg', 'ffprobe']) {
+    const tl = tools[name] || { state: 'missing' };
+    const it = { id: 'tool-' + name, title: name + ' - ' + T('rcUse_' + name.replace('-', '')), state: 'ok', detail: '', fixes: [] };
+    if (tl.state === 'repairing') { it.state = 'busy'; it.detail = T('rcRepairing'); }
+    else if (tl.state === 'ok') it.detail = T('rcSource_' + (tl.source || 'bundled'));
+    else {
+      it.state = 'problem';
+      const manual = { text: T('rcFixManual', { tool: name }), buttons: [B('rcBtnToolPage', 'page-' + (name === 'ffprobe' ? 'ffmpeg' : name)), B('rcBtnToolsFolder', 'tools-folder'), B('rcBtnCheck', 'check')] };
+      if (tl.state === 'blocked') {
+        it.detail = T('rcToolBlocked', { tool: name });
+        it.fixes = [fixQuarantine, fixExclude, fixRepair('rcFixRedownload'), manual];
+      } else {
+        it.detail = T('rcToolMissing', { tool: name });
+        it.fixes = [fixRepair(), fixQuarantine, fixExclude];
+        if (st && st.portable) it.fixes.push({ text: T('rcFixInstaller'), buttons: [B('rcBtnInstaller', 'installer')] });
+        it.fixes.push(manual);
+      }
+    }
+    items.push(it);
+  }
+  // The YouTube helper
+  {
+    const js = st && st.jsRuntime;
+    const it = { id: 'js-runtime', title: T('rcJsTitle'), state: 'ok', detail: T('rcJsOk'), fixes: [] };
+    if (js === 'unknown' || js == null) { it.state = 'info'; it.detail = T('rcJsUnknown'); }
+    else if (js === 'downloading') { it.state = 'busy'; it.detail = T('rcRepairing'); }
+    else if (js !== 'ok') {
+      it.state = 'problem'; it.detail = T('rcJsMissing');
+      it.fixes = [fixRepair(), { text: T('rcFixDenoManual'), buttons: [B('rcBtnDenoPage', 'page-deno'), B('rcBtnCheck', 'check')] }];
+    }
+    items.push(it);
+  }
+  // Disk space
+  if (st && typeof st.freeGb === 'number') {
+    const low = st.freeGb < 1;
+    items.push({ id: 'disk', title: T('rcDiskTitle'), state: low ? 'problem' : 'ok',
+      detail: T(low ? 'rcDiskLow' : 'rcDiskOk', { gb: num(st.freeGb) }),
+      fixes: low ? [
+        { text: T('rcFixStorage'), buttons: [B('srBtnStorage', 'storage')] },
+        { text: T('rcFixBreakdown'), buttons: [B('rcBtnBreakdown', 'storage-breakdown')] },
+        { text: T('rcFixRecycle'), buttons: [] },
+      ] : [] });
+  }
+  // AI engines (analysis, stems, transcription)
+  {
+    const e = (st && st.engines) || {};
+    const it = { id: 'engines', title: T('rcEnginesTitle'), state: 'ok', detail: T('rcEnginesOk'), fixes: [] };
+    if (!e.installed) {
+      it.state = 'info'; it.detail = T('rcEnginesNone');
+      it.fixes = [{ text: T('rcFixEnginesSetup'), buttons: [B('rcBtnEnginesSetup', 'engines-setup')] }];
+    } else if (e.ok === false) {
+      it.state = 'problem';
+      it.detail = T('rcEnginesBroken', { pkgs: (e.broken || []).slice(0, 4).join(', ') || '?' });
+      it.fixes = [
+        { text: T('rcFixEnginesVerify'), buttons: [B('rcBtnVerify', 'engines-verify')] },
+        { text: T('rcFixEnginesAgain'), buttons: [B('rcBtnEnginesSetup', 'engines-setup')] },
+        fixQuarantine,
+      ];
+    } else if (e.ok == null) {
+      it.state = 'info'; it.detail = T('rcEnginesUnchecked');
+      it.fixes = [{ text: T('rcFixEnginesVerify'), buttons: [B('rcBtnVerify', 'engines-verify')] }];
+    }
+    items.push(it);
+  }
+  // Always: what to do when nothing above helped
+  items.push({ id: 'still', title: T('rcStillTitle'), state: 'info', detail: '', fixes: [
+    { text: T('rcFixRestart'), buttons: [B('rcBtnRestart', 'restart')] },
+    { text: T('rcFixCopy'), buttons: [B('rcBtnCopy', 'copy-report')] },
+  ] });
+  return { items, problems: items.filter((i) => i.state === 'problem').length };
+}
+// ─── END REPAIR CENTER CORE ───
+let _rcStatus = null;
+async function openRepairCenter() {
+  let modal = document.getElementById('repair-center-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'repair-center-modal';
+    modal.className = 'setup-modal';
+    modal.addEventListener('click', (ev) => { if (ev.target === modal) closeRepairCenter(); });
+    document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && modal.style.display !== 'none') closeRepairCenter(); });
+    document.body.appendChild(modal);
+  }
+  modal.innerHTML = '<div class="setup-card rc-card"><div class="rc-head"><div><div class="rc-title"></div><div class="rc-sub"></div></div>' +
+    '<button class="btn xs" type="button" data-rc="close" aria-label="Close"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>' +
+    '<div class="rc-body"></div></div>';
+  modal.querySelector('.rc-title').textContent = t('rcTitle');
+  modal.querySelector('.rc-sub').textContent = t('rcSub');
+  modal.querySelector('[data-rc="close"]').onclick = closeRepairCenter;
+  modal.style.display = 'flex';
+  await renderRepairCenter();
+}
+function closeRepairCenter() {
+  const m = document.getElementById('repair-center-modal');
+  if (m) m.style.display = 'none';
+}
+async function renderRepairCenter() {
+  const body = document.querySelector('#repair-center-modal .rc-body');
+  if (!body) return;
+  body.textContent = t('rcChecking');
+  try {
+    _rcStatus = await _fetchJsonWithTimeout(API + '/repair/status', 15000);
+    // An error answer ({ error }) must not read as "every tool missing".
+    if (!_rcStatus || typeof _rcStatus.tools !== 'object') throw new Error('bad status');
+  } catch {
+    // The backend itself is down: the one fix left is a restart.
+    body.textContent = '';
+    const p = document.createElement('div'); p.className = 'rc-detail'; p.textContent = t('srRunFailed');
+    const b = document.createElement('button'); b.className = 'btn sm'; b.type = 'button'; b.textContent = t('rcBtnRestart');
+    b.onclick = () => repairCenterAct('restart');
+    body.append(p, b);
+    return;
+  }
+  const m = repairCenterModel(_rcStatus, t);
+  body.textContent = '';
+  const sum = document.createElement('div');
+  sum.className = 'rc-summary ' + (m.problems ? 'bad' : 'good');
+  sum.textContent = m.problems ? t('rcSummaryBad').replace('{n}', m.problems) : t('rcSummaryGood');
+  body.appendChild(sum);
+  for (const it of m.items) {
+    const box = document.createElement('div');
+    box.className = 'rc-item ' + it.state;
+    const h = document.createElement('div'); h.className = 'rc-item-head';
+    const dot = document.createElement('span'); dot.className = 'rc-dot';
+    const ti = document.createElement('span'); ti.className = 'rc-item-title'; ti.textContent = it.title;
+    h.append(dot, ti);
+    box.appendChild(h);
+    if (it.detail) { const d = document.createElement('div'); d.className = 'rc-detail'; d.textContent = it.detail; box.appendChild(d); }
+    if (it.fixes.length) {
+      const ol = document.createElement('ol'); ol.className = 'rc-fixes';
+      for (const f of it.fixes) {
+        const li = document.createElement('li');
+        const tx = document.createElement('div'); tx.textContent = f.text; li.appendChild(tx);
+        if (f.buttons.length) {
+          const row = document.createElement('div'); row.className = 'rc-btns';
+          for (const bt of f.buttons) {
+            const b = document.createElement('button'); b.type = 'button'; b.className = 'btn xs'; b.textContent = bt.label;
+            b.onclick = () => repairCenterAct(bt.action, b);
+            row.appendChild(b);
+          }
+          li.appendChild(row);
+        }
+        ol.appendChild(li);
+      }
+      box.appendChild(ol);
+    }
+    body.appendChild(box);
+  }
+}
+function _openEnginesSettings() {
+  closeRepairCenter();
+  if (typeof switchTab === 'function') switchTab('settings');
+  setTimeout(() => {
+    const wrap = document.querySelector('.settings-section[data-section="engines"]');
+    if (wrap && wrap.classList.contains('collapsed')) toggleSettingsSection('engines');
+    if (wrap) wrap.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, 100);
+}
+async function repairCenterAct(action, btn) {
+  const openPage = (page) => fetch(API + '/repair/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page }) })
+    .then((r) => { if (!r.ok) throw new Error('open failed'); })
+    .catch(() => showAppNotification(t(page === 'storage' ? 'srOpenStorageManual' : page === 'security' ? 'srOpenSecurityManual' : 'rcOpenFolderFailed'), 'warn', null, 0));
+  if (action === 'repair') {
+    await runSelfRepairNow(btn);
+    setTimeout(renderRepairCenter, 1500);
+  } else if (action === 'check') renderRepairCenter();
+  else if (action === 'security' || action === 'storage' || action === 'app-folder' || action === 'tools-folder') openPage(action);
+  else if (RC_PAGES[action]) openExternalLink(RC_PAGES[action]);
+  else if (action === 'storage-breakdown') { closeRepairCenter(); openStorageBreakdown(); }
+  else if (action === 'engines-setup') _openEnginesSettings();
+  else if (action === 'engines-verify') { await runEngineVerify(btn); renderRepairCenter(); }
+  else if (action === 'restart') { if (window.api && window.api.app && window.api.app.relaunch) window.api.app.relaunch(); else showAppNotification(t('rcRestartManual'), 'warn', null, 0); }
+  else if (action === 'copy-report') {
+    const txt = 'Freq.Phull repair report\n' + JSON.stringify(_rcStatus || {}, null, 2);
+    navigator.clipboard.writeText(txt).then(() => showAppNotification(t('rcCopied'), 'done', null, 4000)).catch(() => {});
+  }
+}
+
+// actionLabel (0.7.49): visible buttons that say what a click does ("Open
+// Windows Security"), so the way out is obvious. One label runs onClick; a
+// list of { label, fn } gives each button its own action.
+function showAppNotification(msg, type, onClick, durationMs, actionLabel) {
   const stack = _getNotifStack();
   const t = _NOTIF_TYPE_MAP[type] || 'info';
   const duration = (typeof durationMs === 'number') ? durationMs : 5500;
@@ -1983,11 +2237,35 @@ function showAppNotification(msg, type, onClick, durationMs) {
       ? '<div class="app-notif-timer"><div class="app-notif-timer-fill" style="animation-duration:' + duration + 'ms"></div></div>'
       : '');
   el.querySelector('.app-notif-msg').textContent = String(msg == null ? '' : msg);
+  // actionLabel: one label (runs onClick), or a list of { label, fn } -
+  // e.g. the fix itself plus "All fixes" (the Repair center).
+  const _actions = Array.isArray(actionLabel) ? actionLabel.filter((a) => a && a.label && typeof a.fn === 'function')
+    : (actionLabel && typeof onClick === 'function') ? [{ label: actionLabel, fn: onClick }] : [];
+  if (_actions.length) {
+    el.classList.add('has-action');   // the whole message shows (no 3-line cut)
+    const row = document.createElement('div');
+    row.className = 'app-notif-actions';
+    _actions.forEach((a, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'app-notif-action';
+      b.dataset.i = String(i);
+      b.textContent = String(a.label);
+      row.appendChild(b);
+    });
+    el.querySelector('.app-notif-body').appendChild(row);
+  }
 
   // Click handling: body click runs onClick + dismisses; X dismisses only.
   el.addEventListener('click', (ev) => {
     if (ev.target.closest('.app-notif-close')) {
       _dismissNotif(el);
+      return;
+    }
+    const ab = ev.target.closest('.app-notif-action');
+    if (ab && _actions[+ab.dataset.i]) {
+      _dismissNotif(el);
+      try { _actions[+ab.dataset.i].fn(); } catch {}
       return;
     }
     _dismissNotif(el);
@@ -5080,10 +5358,14 @@ async function loadHistory(){
   const t0 = performance.now();
   let bytes = 0;
   try {
+    // The change counter first, so the safety net starts from here.
+    let ver = null;
+    try { ver = await (await fetch(API + '/history/version')).json(); } catch {}
     const res = await fetch(API+'/history');
     const text = await res.text();          // measure the real payload
     bytes = text.length;
     histData = JSON.parse(text);
+    if (ver && typeof ver.version === 'number') _histSeen = { version: ver.version, boot: ver.boot || null };
   } catch { histData=[]; }
   const tFetched = performance.now();
   renderHistory();
@@ -5130,12 +5412,40 @@ async function loadHistory(){
 // window collapse into one fetch, and any that arrive while a fetch is in
 // flight cause exactly one more fetch afterwards (so the final state is
 // never stale), never one per event.
+//
+// 0.7.47 ("After a certain amount of time the history stops refreshing"):
+// two ways it could stop for good, both closed here.
+//   1. A /history fetch that never answers kept _histRefreshInFlight true
+//      forever, and every later event only set _histRefreshAgain. Now each
+//      fetch is abandoned after HISTORY_REFRESH_TIMEOUT_MS and the guard is
+//      always released.
+//   2. Events that never arrive (an event stream the browser gave up on, or
+//      one left dead by sleep). The server counts History changes
+//      (GET /history/version); this page checks it every
+//      HISTORY_VERSION_POLL_MS and when the window regains focus, and
+//      refreshes when it is behind.
+// Timeouts, missed changes and event-stream drops are written to the log.
 const HISTORY_REFRESH_DEBOUNCE_MS = 200;
+const HISTORY_REFRESH_TIMEOUT_MS = 20000;
+const HISTORY_VERSION_POLL_MS = 30000;
 let _histRefreshTimer = null, _histRefreshInFlight = false, _histRefreshAgain = false;
+let _histSeen = { version: 0, boot: null };   // the server's History change counter we are up to date with
 function requestHistoryRefresh() {
   if (_histRefreshInFlight) { _histRefreshAgain = true; return; }
   if (_histRefreshTimer) return;
   _histRefreshTimer = setTimeout(_runHistoryRefresh, HISTORY_REFRESH_DEBOUNCE_MS);
+}
+// Is the page behind the server? (A different boot = the server restarted.)
+function historyIsBehind(seen, server) {
+  if (!server || typeof server.version !== 'number') return false;
+  if (server.boot && seen.boot && server.boot !== seen.boot) return true;
+  return server.version > (seen.version || 0);
+}
+async function _fetchJsonWithTimeout(url, ms) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try { return await (await fetch(url, { signal: ctl.signal })).json(); }
+  finally { clearTimeout(timer); }
 }
 async function _runHistoryRefresh() {
   _histRefreshTimer = null;
@@ -5143,15 +5453,36 @@ async function _runHistoryRefresh() {
   try {
     do {
       _histRefreshAgain = false;
+      // The counter first: whatever /history returns is at least this new.
+      let ver = null;
+      try { ver = await _fetchJsonWithTimeout(API + '/history/version', HISTORY_REFRESH_TIMEOUT_MS); } catch {}
       let data;
-      try { data = await (await fetch(API + '/history')).json(); } catch { break; }
+      try { data = await _fetchJsonWithTimeout(API + '/history', HISTORY_REFRESH_TIMEOUT_MS); }
+      catch (e) {
+        if (e && e.name === 'AbortError') diagLog('History refresh timed out after ' + (HISTORY_REFRESH_TIMEOUT_MS / 1000) + ' s, will retry', 'warn');
+        break;
+      }
+      if (!Array.isArray(data)) break;
       histData = data;
+      if (ver && typeof ver.version === 'number') _histSeen = { version: ver.version, boot: ver.boot || null };
       renderHistory();
     } while (_histRefreshAgain);
   } finally {
     _histRefreshInFlight = false;
   }
 }
+// The safety net: refresh when the server has changes this page missed.
+async function checkHistoryVersion(why) {
+  if (_histRefreshInFlight || _histRefreshTimer) return;
+  let ver;
+  try { ver = await _fetchJsonWithTimeout(API + '/history/version', 8000); } catch { return; }
+  if (!historyIsBehind(_histSeen, ver)) { if (!_histSeen.boot && ver && ver.boot) _histSeen.boot = ver.boot; return; }
+  diagLog('History was behind the server (change ' + (_histSeen.version || 0) + ' < ' + ver.version + (ver.boot !== _histSeen.boot ? ', server restarted' : '') + ', found by ' + why + '); refreshing', 'warn');
+  requestHistoryRefresh();
+}
+setInterval(() => checkHistoryVersion('timer'), HISTORY_VERSION_POLL_MS);
+window.addEventListener('focus', () => checkHistoryVersion('focus'));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkHistoryVersion('window shown'); });
 // ─── END HISTORY REFRESH COALESCE ───
 
 let _eventsSubscribed = false;
@@ -5237,11 +5568,20 @@ function subscribeToServerEvents() {
           showAppNotification(t('selfHealDone'), 'done', null, 6000);
           if (typeof refreshEnginesDiagRow === 'function') refreshEnginesDiagRow();
         } else if (d.state === 'failed') {
-          showAppNotification(t('selfHealFailed'), 'err', () => {
+          // 'warn', not 'err': the server already reported this failure with
+          // pip's output (selfheal.repair-failed); a red notice was sent to
+          // Sentry a second time as its own issue (ELECTRON-10 = ELECTRON-11).
+          showAppNotification(t('selfHealFailed'), 'warn', () => {
             if (typeof switchTab === 'function') switchTab('settings');
-          }, 9000);
+          }, 0, [{ label: t('rcBtnEnginesSetup'), fn: _openEnginesSettings }, { label: t('srBtnAllFixes'), fn: openRepairCenter }]);
         }
       } catch {}
+    });
+    // SELF REPAIR (0.7.49): the backend fixes missing tools by itself and
+    // says so here; what only the user can fix comes with a button that
+    // opens the right place. Text and button: SELF REPAIR NOTICE CORE.
+    es.addEventListener('self-repair', (ev) => {
+      try { showSelfRepairNotice(JSON.parse(ev.data || '{}')); } catch {}
     });
     es.addEventListener('engines-available', () => {
       window._enginesUnavailableShown = false;
@@ -5269,10 +5609,24 @@ function subscribeToServerEvents() {
         renderBgAnalyzePill(d);
       } catch {}
     });
+    // EventSource retries by itself after a network drop, but gives up for
+    // good (readyState CLOSED) when a reconnect gets an error answer - e.g.
+    // while the backend restarts. Then no History event ever arrived again.
+    // Now: logged, and a fresh stream is opened (0.7.47).
     es.onerror = () => {
-      // EventSource reconnects automatically; nothing to do. We don't
-      // flip _eventsSubscribed back because the same es object retries.
+      if (es.readyState === EventSource.CLOSED) {
+        diagLog('Live updates stream closed by the browser; reopening it', 'warn');
+        try { es.close(); } catch {}
+        _eventsSubscribed = false;
+        setTimeout(() => { subscribeToServerEvents(); checkHistoryVersion('stream reopened'); }, 3000);
+      } else if (!es._dropLogged) {
+        es._dropLogged = true;
+        diagLog('Live updates stream dropped; the browser is reconnecting', 'warn');
+      }
     };
+    es.addEventListener('open', () => {
+      if (es._dropLogged) { es._dropLogged = false; diagLog('Live updates stream reconnected', 'info'); checkHistoryVersion('stream reconnected'); }
+    });
   } catch (e) {
     // SSE unavailable - fall back to no live updates. Not fatal; the
     // user can still refresh manually by revisiting the tab.
@@ -7260,8 +7614,29 @@ function histVisibleRows() {
   };
   const matchesSearch = (h) =>
     !q || (h.title || '').toLowerCase().includes(q) || (h.channel || '').toLowerCase().includes(q);
-  return histData.filter(h => matchesSearch(h) && matchesFilter(h));
+  // Hidden folders: their tracks are left out of everything History shows
+  // (list, search, Select All, the play list) unless the "Hidden folders"
+  // filter, or that hidden folder itself, is picked.
+  if (filterVal === 'hidden') return histData.filter(h => matchesSearch(h) && histIsHidden(h));
+  const pickedHiddenFolder = filterVal.startsWith('folder:') && histHiddenFolderIds().has(parseInt(filterVal.slice(7), 10));
+  return histData.filter(h => matchesSearch(h) && matchesFilter(h) && (pickedHiddenFolder || !histIsHidden(h)));
 }
+
+// ─── BEGIN HIDDEN FOLDERS CORE ───
+// Folder ids marked hidden (from the Stockpile folder list).
+function histHiddenFolderIds() {
+  return new Set((Array.isArray(spFolders) ? spFolders : []).filter(f => f && f.hidden).map(f => f.id));
+}
+// Is this track in a hidden folder? The track's tags decide once they are
+// loaded (so tagging/untagging shows at once); until then the server's
+// flag on the /history row does (so hidden tracks never flash in).
+function histIsHidden(h) {
+  const tags = (window.histTagsByHistoryId || {})[h.id];
+  const foldersKnown = Array.isArray(spFolders) && spFolders.length > 0;
+  if (tags && foldersKnown) { const ids = histHiddenFolderIds(); return tags.some(t => ids.has(t.folder_id)); }
+  return !!h.hidden;
+}
+// ─── END HIDDEN FOLDERS CORE ───
 
 // The playback started from History follows what History shows now.
 function histFollowPlayList(rows) {
@@ -7282,7 +7657,7 @@ function _renderHistoryImpl(){
   const tagsByHist = window.histTagsByHistoryId || {};
   const allRows = histVisibleRows();
   histFollowPlayList(allRows);
-  _updateHistSearchCount(allRows.length, histData.length);
+  _updateHistSearchCount(allRows.length, filterVal === 'hidden' ? histData.length : histData.filter(h => !histIsHidden(h)).length);
   // Round 82: only the first _histRenderLimit rows go into the page; more
   // are added as the list is scrolled (see HISTORY PAGING). A new search or
   // filter starts from the top again.
@@ -7588,12 +7963,16 @@ async function populateHistoryFilterDropdown() {
   // Built-in option groups: All, Untagged, Favorites, Recent (built-ins),
   // then user folders. "Untagged" is a useful pseudo-filter for cleanup
   // workflows ("what haven't I tagged yet?").
+  // Hidden folders: one "Hidden folders" entry shows all their tracks; each
+  // hidden folder is still listed (marked) so it can be opened on its own.
+  const anyHidden = folders.some(f => f.hidden);
   sel.innerHTML =
     '<option value="all">' + escapeHtml(t('uiAllTracks')) + '</option>' +
     '<option value="untagged">' + escapeHtml(t('spUntaggedLbl')) + '</option>' +
     '<option value="favorites">' + escapeHtml(t('uiFavorites')) + '</option>' +
+    (anyHidden ? '<option value="hidden">' + escapeHtml(t('histHiddenFolders')) + '</option>' : '') +
     (folders.length ? '<optgroup label="' + escapeHtml(t('uiFoldersGroup')) + '">' +
-      folders.map(f => `<option value="folder:${f.id}">${escapeHtml(f.name)} (${f.track_count || 0})</option>`).join('') +
+      folders.map(f => `<option value="folder:${f.id}">${escapeHtml(f.name)} (${f.track_count || 0})${f.hidden ? ' · ' + escapeHtml(t('spHiddenTag')) : ''}</option>`).join('') +
       '</optgroup>' : '');
   // Restore previous selection if it's still valid
   if (Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
@@ -9592,9 +9971,9 @@ function renderStemRow(s, i, analysisMap) {
         <canvas class="stem-wave-canvas" id="stem-wave-${i}"></canvas>
         <div class="stem-wave-playhead" id="stem-wave-ph-${i}"></div>
       </div>
-      <button class="stem-drag-out" onclick="dragStem(event, ${i})"
+      <button class="stem-drag-out" onclick="showStemFile(${i})"
               ondragstart="dragStem(event, ${i})" draggable="true"
-              title="${t('sepSendToSeparator')}">
+              title="${escapeHtml(t('stemDragOutTip'))}">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
       </button>
     </div>`;
@@ -10670,10 +11049,15 @@ function playMastered() {
   }
 }
 
+// The stem's drag-out handle: drag it into a DAW or a folder. Sentry
+// ELECTRON-Q (0.7.45): the button's onclick ran this too, and a click has no
+// dataTransfer, so every click threw "Cannot set properties of undefined
+// (setting 'effectAllowed')". A click now shows the file (showStemFile).
 function dragStem(ev, i) {
   const e = sepAudioMap[i];
   if (!e || !e.path) return;
   ev.stopPropagation();  // prevent the row's own dragstart from firing reorder
+  if (!ev.dataTransfer) return;   // not a drag
   ev.dataTransfer.effectAllowed = 'copy';
 
   if (api.startDrag) {
@@ -10688,6 +11072,14 @@ function dragStem(ev, i) {
   // Browser fallback (rare - Electron preload always provides startDrag)
   const filename = e.path.split(/[/\\]/).pop();
   ev.dataTransfer.setData('DownloadURL', 'audio/wav:' + filename + ':file://' + e.path);
+}
+
+// A click on the drag-out handle: show the stem's file in Explorer.
+function showStemFile(i) {
+  const e = sepAudioMap[i];
+  if (!e || !e.path) return;
+  if (api.showInFolder) api.showInFolder(e.path);
+  else fetch(API + '/open-folder?path=' + encodeURIComponent(e.path.replace(/[\\/][^\\/]+$/, ''))).catch(() => {});
 }
 
 // Lightweight glass-card ghost for stem drags
@@ -11584,6 +11976,86 @@ const T = {
     selfHealStart:'Engine self-repair started',
     selfHealDone:'Engines repaired automatically - everything works again',
     selfHealFailed:'Automatic engine repair failed - open Settings > AI engines to run full setup',
+    srStartTool:'{tool} is missing - downloading a new copy. You can keep working.',
+    srStartFfmpeg:'ffmpeg is missing - downloading a new copy (about 200 MB, a few minutes). You can keep working.',
+    srStartJs:'The YouTube helper is missing - installing it again.',
+    srStartBlocked:'Downloading a fresh copy of {tool}. If your antivirus blocks this one too, allow it in Windows Security.',
+    srDoneTool:'{tool} is back. Try what you were doing again.',
+    srDoneJs:'The YouTube helper is installed again. Try the download again.',
+    srFailedTool:'Could not get {tool} back by itself ({error}). Check your internet connection, then press Try again.',
+    srFailedJs:'Could not install the YouTube helper ({error}). Check your internet connection, then press Try again.',
+    srDiskLow:'Your drive is almost full ({gb} GB free). Downloads and analysis will fail until you free some space.',
+    srAntivirus:'{tool} keeps getting removed or blocked, most likely by your antivirus. In Windows Security, restore it from Protection history and allow Freq.Phull. All fixes lists every other way to solve it.',
+    srBtnRetry:'Try again',
+    srBtnStorage:'Open Storage settings',
+    srBtnSecurity:'Open Windows Security',
+    srOpenStorageManual:'Open Windows Settings > System > Storage to free some space.',
+    srOpenSecurityManual:'Open Windows Security > Virus & threat protection > Protection history.',
+    srNothing:'Nothing to repair - everything is in place.',
+    srRunFailed:'The repair could not start - the app backend is not answering. Restart Freq.Phull.',
+    srName:'Repair',
+    srDesc:'Checks yt-dlp, ffmpeg, the YouTube helper and free disk space, and fixes what it can by itself.',
+    srBtn:'Repair everything',
+    srBtnAllFixes:'All fixes',
+    srDecimal:'.',
+    rcOpenBtn:'Repair center',
+    rcTitle:'Repair center',
+    rcSub:'Everything Freq.Phull needs, and every way to fix what is wrong - try the fixes in order.',
+    rcChecking:'Checking…',
+    rcSummaryGood:'Everything is in place.',
+    rcSummaryBad:'Problems found: {n}. Start with fix 1 of each.',
+    rcUse_ytdlp:'downloads',
+    rcUse_ffmpeg:'converting, analysis and playback',
+    rcUse_ffprobe:'reading file lengths and formats',
+    rcSource_bundled:'Installed with the app.',
+    rcSource_repaired:'Downloaded again by the repair.',
+    rcSource_rescued:'Kept safe from the portable Temp folder.',
+    rcRepairing:'Being repaired right now…',
+    rcToolMissing:'{tool} is missing, so this part of the app cannot work.',
+    rcToolBlocked:'{tool} is there but Windows will not let it start - an antivirus is the usual cause.',
+    rcFixRepair:'Let Freq.Phull download it again by itself (checked against the official checksum).',
+    rcFixRedownload:'Download a fresh copy, in case this one is damaged.',
+    rcFixQuarantine:'If your antivirus removed or blocked it: in Windows Security, open Protection history, restore the file and choose Allow.',
+    rcFixExclude:'Stop it happening again: add the Freq.Phull folder and the tools folder to your antivirus exclusions (Virus & threat protection > Exclusions).',
+    rcFixInstaller:'You use the portable version: Windows can empty the Temp folder it runs from. The installed version keeps its files safe.',
+    rcFixManual:'Last resort: download {tool} yourself from the official page, put the .exe in the tools folder, then press Check again.',
+    rcJsTitle:'YouTube helper (Deno)',
+    rcJsOk:'Installed.',
+    rcJsUnknown:'Not checked yet - it is checked shortly after start.',
+    rcJsMissing:'Missing. Many YouTube downloads need it.',
+    rcFixDenoManual:'Or install Deno yourself from deno.com, then press Check again.',
+    rcDiskTitle:'Free disk space',
+    rcDiskOk:'{gb} GB free.',
+    rcDiskLow:'Only {gb} GB free. Downloads, stems and analysis fail when the drive is full.',
+    rcFixStorage:'Let Windows clean up temporary files and the Recycle Bin.',
+    rcFixBreakdown:'See what your library takes up and remove what you do not need.',
+    rcFixRecycle:'Move big folders (videos, old projects) to another drive.',
+    rcEnginesTitle:'AI engines (analysis, stems, transcription)',
+    rcEnginesOk:'Installed and working.',
+    rcEnginesNone:'Not installed. Downloads work without them; analysis, stems and transcription need them.',
+    rcEnginesBroken:'Installed, but some parts do not load: {pkgs}.',
+    rcEnginesUnchecked:'Installed, not checked yet.',
+    rcFixEnginesSetup:'Run the AI engine setup.',
+    rcFixEnginesVerify:'Check the engines now - if a package is broken, the result offers to repair it.',
+    rcFixEnginesAgain:'Run the setup again to reinstall everything.',
+    rcStillTitle:'Still not working?',
+    rcFixRestart:'Restart Freq.Phull - it checks everything again on start.',
+    rcFixCopy:'Copy a report of these checks to send to support.',
+    rcBtnRepair:'Repair now',
+    rcBtnAppFolder:'Show Freq.Phull folder',
+    rcBtnToolsFolder:'Show tools folder',
+    rcBtnToolPage:'Official download page',
+    rcBtnCheck:'Check again',
+    rcBtnInstaller:'Get the installer',
+    rcBtnDenoPage:'Open deno.com',
+    rcBtnBreakdown:'Library storage',
+    rcBtnEnginesSetup:'Open engine setup',
+    rcBtnVerify:'Check engines',
+    rcBtnRestart:'Restart Freq.Phull',
+    rcBtnCopy:'Copy report',
+    rcCopied:'Report copied.',
+    rcOpenFolderFailed:'The folder could not be opened.',
+    rcRestartManual:'Close Freq.Phull completely and open it again.',
     liteName:'Lite mode',
     liteDesc:'Drops the most expensive visual effects - background blur behind panels, and the largest shadows - and halves the spectrum analyser\'s resolution. Layout, colours and animations are unchanged. Turned on automatically on machines with four cores or less.',
     liteOn:'Lite mode on - effects reduced',
@@ -11661,6 +12133,9 @@ const T = {
     ctxSendConvert:'Send to Convert',
     ctxBuyBeat:'Buy this beat',
     ctxAboutProducer:'About the beatmaker',
+    histHiddenFolders:'Hidden folders', spHiddenTag:'hidden', spHideFromHistory:'Hide from History (the tracks stay on your PC and in this folder)',
+    spShowInHistory:'Show in History again', spFolderHiddenMsg:'"{f}" hidden from History ({n} tracks). They are still on your PC and in Stockpile.',
+    spFolderShownMsg:'"{f}" is back in History ({n} tracks)',
     statedKey:"Producer's key: {k}", statedKeySame:'matches the analysis', statedKeyDetected:'analysis says {k}',
     statedKeyLooking:"Looking for the producer's key…",
     ctxOpenYoutube:'Open the YouTube page',
@@ -12326,7 +12801,7 @@ const T = {
     sep4Stems:'4 Stems', sep6Stems:'6 Stems',
     sepFast:'Fast', sepHigh:'High', sepUltra:'Ultra',
     sepStart:'Separate Stems', sepResults:'Separated Stems',
-    sepSendToSeparator:'Send to Separator',
+    sepSendToSeparator:'Send to Separator', stemDragOutTip:'Drag into your DAW or a folder. Click to show the file',
     sepHistory:'Separator History', sepEmpty:'No separations yet',
     sepMode4Desc:'Vocals · Drums · Bass · Other',
     sepMode6Desc:'Vocals · Drums · Bass · Guitar · Piano · Other',
@@ -12680,6 +13155,86 @@ const T = {
     selfHealStart:'Auto-réparation des moteurs démarrée',
     selfHealDone:'Moteurs réparés automatiquement - tout fonctionne à nouveau',
     selfHealFailed:'Échec de la réparation automatique - ouvrez Paramètres > Moteurs IA pour relancer la configuration complète',
+    srStartTool:"{tool} est manquant - téléchargement d'une nouvelle copie. Vous pouvez continuer à travailler.",
+    srStartFfmpeg:"ffmpeg est manquant - téléchargement d'une nouvelle copie (environ 200 Mo, quelques minutes). Vous pouvez continuer à travailler.",
+    srStartJs:"L'assistant YouTube est manquant - réinstallation en cours.",
+    srStartBlocked:"Téléchargement d'une nouvelle copie de {tool}. Si votre antivirus la bloque aussi, autorisez-la dans Sécurité Windows.",
+    srDoneTool:'{tool} est de retour. Réessayez ce que vous faisiez.',
+    srDoneJs:"L'assistant YouTube est réinstallé. Relancez le téléchargement.",
+    srFailedTool:'Impossible de récupérer {tool} automatiquement ({error}). Vérifiez votre connexion Internet, puis appuyez sur Réessayer.',
+    srFailedJs:"Impossible d'installer l'assistant YouTube ({error}). Vérifiez votre connexion Internet, puis appuyez sur Réessayer.",
+    srDiskLow:"Votre disque est presque plein ({gb} Go libres). Les téléchargements et l'analyse échoueront tant que vous n'aurez pas libéré de l'espace.",
+    srAntivirus:"{tool} est sans cesse supprimé ou bloqué, très probablement par votre antivirus. Dans Sécurité Windows, restaurez-le depuis l'historique de protection et autorisez Freq.Phull. Le bouton « Toutes les solutions » montre les autres façons de régler le problème.",
+    srBtnRetry:'Réessayer',
+    srBtnStorage:'Ouvrir les paramètres de stockage',
+    srBtnSecurity:'Ouvrir Sécurité Windows',
+    srOpenStorageManual:"Ouvrez Paramètres Windows > Système > Stockage pour libérer de l'espace.",
+    srOpenSecurityManual:'Ouvrez Sécurité Windows > Protection contre les virus et menaces > Historique de protection.',
+    srNothing:'Rien à réparer - tout est en place.',
+    srRunFailed:"La réparation n'a pas pu démarrer - le moteur de l'application ne répond pas. Redémarrez Freq.Phull.",
+    srName:'Réparer',
+    srDesc:"Vérifie yt-dlp, ffmpeg, l'assistant YouTube et l'espace disque libre, et répare seul ce qu'il peut.",
+    srBtn:'Tout réparer',
+    srBtnAllFixes:'Toutes les solutions',
+    srDecimal:',',
+    rcOpenBtn:'Centre de réparation',
+    rcTitle:'Centre de réparation',
+    rcSub:"Tout ce dont Freq.Phull a besoin, et chaque façon de réparer ce qui ne va pas - essayez les solutions dans l'ordre.",
+    rcChecking:'Vérification…',
+    rcSummaryGood:'Tout est en place.',
+    rcSummaryBad:'Problèmes trouvés : {n}. Commencez par la solution 1 de chacun.',
+    rcUse_ytdlp:'téléchargements',
+    rcUse_ffmpeg:'conversion, analyse et lecture',
+    rcUse_ffprobe:'lecture des durées et formats',
+    rcSource_bundled:"Installé avec l'application.",
+    rcSource_repaired:'Téléchargé à nouveau par la réparation.',
+    rcSource_rescued:"Mis à l'abri du dossier Temp de la version portable.",
+    rcRepairing:'Réparation en cours…',
+    rcToolMissing:"{tool} est manquant : cette partie de l'application ne peut pas fonctionner.",
+    rcToolBlocked:"{tool} est présent mais Windows l'empêche de démarrer - un antivirus en est la cause habituelle.",
+    rcFixRepair:'Laisser Freq.Phull le télécharger à nouveau tout seul (vérifié avec la somme de contrôle officielle).',
+    rcFixRedownload:"Télécharger une nouvelle copie, au cas où celle-ci serait endommagée.",
+    rcFixQuarantine:"Si votre antivirus l'a supprimé ou bloqué : dans Sécurité Windows, ouvrez l'historique de protection, restaurez le fichier et choisissez Autoriser.",
+    rcFixExclude:'Pour éviter que cela recommence : ajoutez le dossier de Freq.Phull et le dossier des outils aux exclusions de votre antivirus (Protection contre les virus et menaces > Exclusions).',
+    rcFixInstaller:"Vous utilisez la version portable : Windows peut vider le dossier Temp d'où elle s'exécute. La version installée garde ses fichiers à l'abri.",
+    rcFixManual:'En dernier recours : téléchargez {tool} vous-même depuis la page officielle, placez le .exe dans le dossier des outils, puis appuyez sur Vérifier à nouveau.',
+    rcJsTitle:'Assistant YouTube (Deno)',
+    rcJsOk:'Installé.',
+    rcJsUnknown:'Pas encore vérifié - il est vérifié peu après le démarrage.',
+    rcJsMissing:'Manquant. Beaucoup de téléchargements YouTube en ont besoin.',
+    rcFixDenoManual:'Ou installez Deno vous-même depuis deno.com, puis appuyez sur Vérifier à nouveau.',
+    rcDiskTitle:'Espace disque libre',
+    rcDiskOk:'{gb} Go libres.',
+    rcDiskLow:"Seulement {gb} Go libres. Les téléchargements, les stems et l'analyse échouent quand le disque est plein.",
+    rcFixStorage:'Laisser Windows nettoyer les fichiers temporaires et la Corbeille.',
+    rcFixBreakdown:"Voir ce qu'occupe votre bibliothèque et supprimer ce dont vous n'avez pas besoin.",
+    rcFixRecycle:'Déplacer les gros dossiers (vidéos, anciens projets) vers un autre disque.',
+    rcEnginesTitle:'Moteurs IA (analyse, stems, transcription)',
+    rcEnginesOk:'Installés et fonctionnels.',
+    rcEnginesNone:"Non installés. Les téléchargements fonctionnent sans eux ; l'analyse, les stems et la transcription en ont besoin.",
+    rcEnginesBroken:'Installés, mais certaines parties ne se chargent pas : {pkgs}.',
+    rcEnginesUnchecked:'Installés, pas encore vérifiés.',
+    rcFixEnginesSetup:'Lancer la configuration des moteurs IA.',
+    rcFixEnginesVerify:'Vérifier les moteurs maintenant - si un paquet est cassé, le résultat propose de le réparer.',
+    rcFixEnginesAgain:'Relancer la configuration pour tout réinstaller.',
+    rcStillTitle:'Ça ne marche toujours pas ?',
+    rcFixRestart:'Redémarrer Freq.Phull - tout est revérifié au démarrage.',
+    rcFixCopy:'Copier un rapport de ces vérifications à envoyer au support.',
+    rcBtnRepair:'Réparer maintenant',
+    rcBtnAppFolder:'Afficher le dossier Freq.Phull',
+    rcBtnToolsFolder:'Afficher le dossier des outils',
+    rcBtnToolPage:'Page de téléchargement officielle',
+    rcBtnCheck:'Vérifier à nouveau',
+    rcBtnInstaller:"Obtenir l'installateur",
+    rcBtnDenoPage:'Ouvrir deno.com',
+    rcBtnBreakdown:'Stockage de la bibliothèque',
+    rcBtnEnginesSetup:'Ouvrir la configuration des moteurs',
+    rcBtnVerify:'Vérifier les moteurs',
+    rcBtnRestart:'Redémarrer Freq.Phull',
+    rcBtnCopy:'Copier le rapport',
+    rcCopied:'Rapport copié.',
+    rcOpenFolderFailed:"Le dossier n'a pas pu être ouvert.",
+    rcRestartManual:'Fermez complètement Freq.Phull et rouvrez-le.',
     liteName:'Mode léger',
     liteDesc:'Retire les effets les plus coûteux - le flou derrière les panneaux et les ombres les plus larges - et divise par deux la résolution de l\'analyseur de spectre. La mise en page, les couleurs et les animations restent identiques. Activé automatiquement sur les machines de quatre cœurs ou moins.',
     liteOn:'Mode léger activé - effets réduits',
@@ -12757,6 +13312,9 @@ const T = {
     ctxSendConvert:'Envoyer vers Convertir',
     ctxBuyBeat:'Acheter cette prod',
     ctxAboutProducer:'À propos du beatmaker',
+    histHiddenFolders:'Dossiers masqués', spHiddenTag:'masqué', spHideFromHistory:"Masquer de l'historique (les pistes restent sur votre PC et dans ce dossier)",
+    spShowInHistory:"Réafficher dans l'historique", spFolderHiddenMsg:"« {f} » masqué de l'historique ({n} pistes). Elles restent sur votre PC et dans le Stockpile.",
+    spFolderShownMsg:"« {f} » est de retour dans l'historique ({n} pistes)",
     statedKey:'Tonalité du beatmaker : {k}', statedKeySame:"identique à l'analyse", statedKeyDetected:"l'analyse indique {k}",
     statedKeyLooking:'Recherche de la tonalité du beatmaker…',
     ctxOpenYoutube:'Ouvrir la page YouTube',
@@ -13423,7 +13981,7 @@ const T = {
     sep4Stems:'4 stems', sep6Stems:'6 stems',
     sepFast:'Rapide', sepHigh:'Haute', sepUltra:'Ultra',
     sepStart:'Séparer les stems', sepResults:'Stems séparés',
-    sepSendToSeparator:'Envoyer au séparateur',
+    sepSendToSeparator:'Envoyer au séparateur', stemDragOutTip:'Glissez vers votre DAW ou un dossier. Cliquez pour afficher le fichier',
     sepHistory:'Historique du séparateur', sepEmpty:'Aucune séparation pour l\'instant',
     sepMode4Desc:'Voix · Batterie · Basse · Autre',
     sepMode6Desc:'Voix · Batterie · Basse · Guitare · Piano · Autre',
@@ -14379,6 +14937,14 @@ function renderSettings() {
         <svg class="settings-section-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
       </button>
       <div class="settings-section-body" id="settings-body-maintenance"><div class="settings-section-body-inner">
+        <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">${t('srName')}</div>
+                <div class="setting-desc">${t('srDesc')}</div>
+              </div>
+              <button class="btn sm" id="repair-all-btn" onclick="runSelfRepairNow(this)"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-7 7 2 2 7-7a4 4 0 0 0 5.4-5.4l-2.5 2.5-2-2 2.5-2.5z"/></svg> ${t('srBtn')}</button>
+              <button class="btn sm" id="repair-center-btn" onclick="openRepairCenter()">${t('rcOpenBtn')}</button>
+            </div>
         <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">${t('storName')}</div>
@@ -15560,6 +16126,28 @@ function renderStockpileSummary(s) {
   if ($('sp-stat-untagged'))  $('sp-stat-untagged').textContent  = s.untagged ?? 0;
 }
 
+// Hide a folder's tracks from History (they stay on disk, in the folder and
+// in Stockpile), or show them again.
+async function toggleFolderHidden(id) {
+  const f = spFolders.find(x => x.id === id);
+  if (!f) return;
+  const hidden = !f.hidden;
+  try {
+    const r = await fetch(API + '/stockpile/folders/' + id + '/hidden', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hidden }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    f.hidden = hidden ? 1 : 0;
+    renderStockpileFolders();
+    populateHistoryFilterDropdown();
+    renderHistory();
+    showAppNotification((hidden ? t('spFolderHiddenMsg') : t('spFolderShownMsg')).replace('{f}', f.name).replace('{n}', j.tracks), 'ok', null, 3500);
+  } catch (e) {
+    showAppNotification(t('tActionFailed') + ': ' + e.message, 'err');
+  }
+}
+
 function renderStockpileFolders() {
   const grid = document.getElementById('sp-folder-grid');
   if (!grid) return;
@@ -15593,10 +16181,11 @@ function renderStockpileFolders() {
     card.innerHTML = `
       <div class="sp-fc-actions">
         ${canAutoMatch ? `<button title="${t('spAutoMatchTooltip')}" class="sp-fc-magic" onclick="openMatchPreview(${f.id})"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.3L4.8 10l5.3 1.9L12 17l1.9-5.3L19.2 10l-5.3-1.9zM5 3v4M3 5h4M19 17v4M17 19h4"/></svg></button>` : ''}
+        <button class="sp-fc-hide${f.hidden ? ' on' : ''}" title="${escapeHtml(f.hidden ? t('spShowInHistory') : t('spHideFromHistory'))}" aria-pressed="${f.hidden ? 'true' : 'false'}" onclick="toggleFolderHidden(${f.id})">${f.hidden ? '<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>' : '<svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>'}</button>
         <button title="Edit" onclick="editFolder(${f.id})"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button>
         <button title="Delete" onclick="deleteFolder(${f.id})">×</button>
       </div>
-      <div class="sp-fc-name"><span class="sp-fc-color" ${f.color ? `style="background:${escapeHtml(f.color)}"` : ''}></span>${escapeHtml(f.name)}</div>
+      <div class="sp-fc-name"><span class="sp-fc-color" ${f.color ? `style="background:${escapeHtml(f.color)}"` : ''}></span>${escapeHtml(f.name)}${f.hidden ? `<span class="sp-fc-hidden-badge">${escapeHtml(t('spHiddenTag'))}</span>` : ''}</div>
       <div class="sp-fc-count">${f.track_count} ${f.track_count === 1 ? t('spTrack') : t('spTracks')} <span class="sp-fc-size" id="sp-fc-size-${f.id}" style="opacity:.6;margin-left:6px"></span></div>
       ${f.description ? `<div class="sp-fc-desc">${escapeHtml(f.description)}</div>` : ''}
       ${seedsTxt ? `<div class="sp-fc-seeds">${escapeHtml(seedsTxt)}${f.artist_seeds.split(',').length > 3 ? ' …' : ''}</div>` : ''}
@@ -17373,7 +17962,7 @@ const RB_AT_SCALES = ['chromatic', 'major', 'minor', 'harmonicMinor', 'melodicMi
 // report can be matched to the exact build unambiguously, no more
 // "it's from the new build" back-and-forth with no way to verify it.
 // Bump this string every time a build is delivered.
-const RB_BUILD_ID = 'r85';
+const RB_BUILD_ID = 'r89';
 try { rbLog('Topliner build: ' + RB_BUILD_ID); } catch (e) {}
 const NOTE_NAMES_RB = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 // Mirrors SCALE_INTERVALS in renderer/autotune-worklet.js exactly (that

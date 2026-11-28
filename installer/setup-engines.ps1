@@ -643,7 +643,11 @@ function Invoke-PipInstall {
 # bypassing the wheel cache, and emit the same JSON events as full setup
 # so the server's existing parser handles both modes.
 if ($Repair) {
-    $pkgList = @($Packages -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    # 0.7.49 (Sentry ELECTRON-11): split only at a comma that starts a new
+    # package name. "numpy>=1.24,<2.1" is ONE requirement; a plain comma
+    # split made "<2.1" a package of its own, pip refused it ("Invalid
+    # requirement") and every numpy repair failed in seconds.
+    $pkgList = @($Packages -split ",(?=\s*[A-Za-z0-9])" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($pkgList.Count -eq 0) {
         EmitError "Repair mode called with no packages" "This is an app bug - report it."
     }

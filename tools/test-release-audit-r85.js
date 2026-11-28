@@ -85,8 +85,11 @@ const unaccented = ['Mise a jour', 'MISE A JOUR', "'A JOUR'", 'derniere', 'prete
 const stillBare = unaccented.filter((w) => frBlock.includes(w));
 check('the updater\'s French has its accents (it had none: "derniere version", "Mise a jour")', stillBare.length === 0, stillBare.join(', '));
 const wn = upd.slice(upd.indexOf('const WHATS_NEW = {'), upd.indexOf('const I = {'));
+// Short (at most 8 lines a language) and the same length in both. It was
+// exactly 6 for 0.7.45; 0.7.46 added its fix on top.
+const wnLines = (lang) => { const b = wn.slice(wn.indexOf(lang + ': ['), wn.indexOf('],', wn.indexOf(lang + ': ['))); return (b.match(/^ {6}'/gm) || []).length; };
 check('What\'s new describes this release, in both languages, short', /73%/.test(wn) && /73 %/.test(wn) && /Beat options/.test(wn) && /Options du beat/.test(wn)
-  && (wn.match(/^ {6}'/gm) || []).length === 12, (wn.match(/^ {6}'/gm) || []).length + ' lines');
+  && wnLines('en') === wnLines('fr') && wnLines('en') >= 3 && wnLines('en') <= 8, wnLines('en') + ' + ' + wnLines('fr') + ' lines');
 
 // ── 3. Undefined name found by the TypeScript scan ──
 check('rbAutotunePanelPopulated is declared before it is read',

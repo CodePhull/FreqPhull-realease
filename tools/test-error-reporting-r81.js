@@ -100,7 +100,14 @@ function req(port, method, p, body, headers) {
     console.log('  skip real-server checks: node_modules not installed (run npm install)');
   } else {
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-report-'));
-    const PORT = 47000 + Math.floor(Math.random() * 900);
+    // A port the system says is free (0.7.49). A random 47000-47899 pick
+    // could land on 47891, which the installed app holds while it runs:
+    // one full gauntlet failed "server started" here and passed on every
+    // re-run, with startup measured at 1.3 s against the 15 s wait.
+    const PORT = await new Promise((resolve) => {
+      const probe = require('net').createServer();
+      probe.listen(0, '127.0.0.1', () => { const p = probe.address().port; probe.close(() => resolve(p)); });
+    });
     const srv = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
       cwd: ROOT,
       env: { ...process.env, PORT: String(PORT), USER_DATA: path.join(work, 'data'), RESOURCES_PATH: ROOT, FREQPHULL_NO_CRASH_REPORT: '1' },
@@ -109,7 +116,7 @@ function req(port, method, p, body, headers) {
     srv.stdout.on('data', (d) => { log += d; }); srv.stderr.on('data', (d) => { log += d; });
     try {
       for (let t = 0; t < 150 && !/listening on port/.test(log); t++) await new Promise((r) => setTimeout(r, 100));
-      check('server started', /listening on port/.test(log));
+      check('server started', /listening on port/.test(log), /listening on port/.test(log) ? '' : 'port ' + PORT + ', log: ' + log.slice(-400).replace(/\s+/g, ' '));
       const reports = () => (log.match(/\[report\] [^\n]*/g) || []);
       const before = reports().length;
 

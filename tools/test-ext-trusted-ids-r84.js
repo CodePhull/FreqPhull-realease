@@ -109,8 +109,17 @@ function chromiumId(dir, work) {
   if (!fs.existsSync(mainJs)) fs.writeFileSync(mainJs, "const { app, session } = require('electron');\napp.whenReady().then(async () => {\n  try { const e = await session.defaultSession.loadExtension(process.argv[process.argv.length - 1]); console.log('CHROMIUM_ID ' + e.id); }\n  catch (e) { console.log('LOAD_ERROR ' + e.message); }\n  app.quit();\n});\n");
   // Any value of ELECTRON_RUN_AS_NODE (even empty) makes Electron plain Node.
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
-  const out = spawnSync(electron, [mainJs, dir], { encoding: 'utf8', timeout: 60000, env });
-  return (String(out.stdout || '').match(/CHROMIUM_ID ([a-p]{32})/) || [])[1] || null;
+  // 0.7.49: one full gauntlet got no id at all from the first launch (the
+  // second, same run, was right; every re-run passed). A launch that prints
+  // no id is retried once and its output shown; a WRONG id still fails.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const out = spawnSync(electron, [mainJs, dir], { encoding: 'utf8', timeout: 60000, env });
+    const id = (String(out.stdout || '').match(/CHROMIUM_ID ([a-p]{32})/) || [])[1];
+    if (id) return id;
+    console.log('  note: Electron launch ' + attempt + ' gave no id (status ' + out.status + (out.error ? ', ' + out.error.code : '') + '): ' +
+      String((out.stdout || '') + (out.stderr || '')).replace(/\s+/g, ' ').slice(-300));
+  }
+  return null;
 }
 
 // ── 5. Real server, with its own home folder (the real settings are never touched) ──

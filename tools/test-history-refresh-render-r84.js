@@ -99,8 +99,9 @@ const sb = {
 sb.window.window = sb.window;
 vm.createContext(sb);
 // The real functions, plus the module-level state they use.
-const src = ['histVisibleRows', 'histFollowPlayList', '_renderHistoryImpl', 'requestRenderHistory'].map(fnSource).join('\n');
-vm.runInContext('var _histRenderLimit = 200, _histLastQueryKey = null, _histFilteredIds = [], _histPagingGrow = false, _renderHistoryQueued = false;\n' +
+// 0.7.47: histVisibleRows also asks the hidden-folder helpers.
+const src = ['histVisibleRows', 'histHiddenFolderIds', 'histIsHidden', 'histFollowPlayList', '_renderHistoryImpl', 'requestRenderHistory'].map(fnSource).join('\n');
+vm.runInContext('var spFolders = [], _histRenderLimit = 200, _histLastQueryKey = null, _histFilteredIds = [], _histPagingGrow = false, _renderHistoryQueued = false;\n' +
   'function _updateHistSearchCount() {}\nfunction hydrateAllHistoryTags() {}\nfunction _refreshHistoryRowPlayState() {}\n' + src, sb);
 
 // 1. First render after start: empty list.
