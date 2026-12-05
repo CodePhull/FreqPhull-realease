@@ -7011,7 +7011,7 @@ async function checkAndUpdateYtdlp(force) {
     const installed = await ytdlpInstalledVersion();
     ytdlpUpdateState.installed = installed;
     const rel = await fetch('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest', {
-      headers: { 'User-Agent': 'freqphull-updater' },
+      headers: { 'User-Agent': 'freqphull-updater' }, signal: AbortSignal.timeout(30000),
     }).then(r => r.json());
     const latest = (rel && rel.tag_name) ? String(rel.tag_name).replace(/^v/, '') : null;
     ytdlpUpdateState.latest = latest;
@@ -7027,11 +7027,11 @@ async function checkAndUpdateYtdlp(force) {
     const asset = (rel.assets || []).find(a => a.name === assetName);
     const sums = (rel.assets || []).find(a => a.name === 'SHA2-256SUMS');
     if (!asset || !sums) { ytdlpUpdateState.lastResult = 'asset-missing'; return ytdlpUpdateState; }
-    const expected = checksumFor(await fetch(sums.browser_download_url, { headers: { 'User-Agent': 'freqphull-updater' } }).then(r => r.text()), assetName);
+    const expected = checksumFor(await fetch(sums.browser_download_url, { headers: { 'User-Agent': 'freqphull-updater' }, signal: AbortSignal.timeout(30000) }).then(r => r.text()), assetName);
     if (!expected) throw new Error('no published checksum for ' + assetName);
     slog('ytdlp-update: downloading ' + latest + ' (' + assetName + ', ' + Math.round(asset.size / 1048576) + ' MB)');
     const buf = Buffer.from(await fetch(asset.browser_download_url, {
-      headers: { 'User-Agent': 'freqphull-updater' },
+      headers: { 'User-Agent': 'freqphull-updater' }, signal: AbortSignal.timeout(600000),
     }).then(r => r.arrayBuffer()));
     if (buf.length < 1000000) throw new Error('download too small (' + buf.length + ' bytes)');
     const got = require('crypto').createHash('sha256').update(buf).digest('hex');
@@ -7051,7 +7051,8 @@ async function checkAndUpdateYtdlp(force) {
   } catch (e) {
     ytdlpUpdateState.lastResult = 'error: ' + e.message;
     slog('ytdlp-update failed: ' + e.message);
-    report('ytdlp.update-failed', e, { installed: ytdlpUpdateState.installed, latest: ytdlpUpdateState.latest });
+    // An offline PC or a GitHub rate limit is not a bug (selfRepairFailureKind).
+    if (selfRepairFailureKind(e) === 'other') report('ytdlp.update-failed', e, { installed: ytdlpUpdateState.installed, latest: ytdlpUpdateState.latest });
   } finally {
     ytdlpUpdateState.checking = false;
   }
@@ -7108,10 +7109,9 @@ async function ensureDeno() {
     jsRuntimeState = { status: 'downloading', source: 'app', version: null, error: null };
     // (written https:\/\/ - tools/xref.py strips from "//" to end of line)
     const base = 'https:\/\/github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip';
-    const ua = { headers: { 'User-Agent': 'freqphull-updater' } };
-    const expected = checksumFor(await fetch(base + '.sha256sum', ua).then(r => r.text()), 'deno-x86_64-pc-windows-msvc.zip');
+    const expected = checksumFor(await (await repairFetch(base + '.sha256sum', 30000)).text(), 'deno-x86_64-pc-windows-msvc.zip');
     if (!expected) throw new Error('no published checksum');
-    const buf = Buffer.from(await fetch(base, ua).then(r => r.arrayBuffer()));
+    const buf = Buffer.from(await (await repairFetch(base, 600000)).arrayBuffer());
     if (buf.length < 10 * 1048576) throw new Error('download too small (' + buf.length + ' bytes)');
     const got = require('crypto').createHash('sha256').update(buf).digest('hex');
     if (got !== expected) throw new Error('checksum mismatch - download discarded');
@@ -7119,8 +7119,9 @@ async function ensureDeno() {
     const zip = path.join(os.tmpdir(), 'freqphull_deno_' + process.pid + '.zip');
     fs.writeFileSync(zip, buf);
     try {
-      // Windows 10+ ships bsdtar, which reads zip files.
-      const r = require('child_process').spawnSync('tar', ['-xf', zip, '-C', DENO_DIR], { windowsHide: true, timeout: 120000 });
+      // Windows 10+ ships bsdtar, which reads zip files - by full path: a
+      // bare 'tar' can be Git's GNU tar from PATH, which cannot (exit 2).
+      const r = require('child_process').spawnSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', zip, '-C', DENO_DIR], { windowsHide: true, timeout: 120000 });
       if (r.status !== 0 || !fs.existsSync(local)) {
         const ps = require('child_process').spawnSync('powershell', ['-NoProfile', '-Command',
           'Expand-Archive -LiteralPath $env:FP_ZIP -DestinationPath $env:FP_DIR -Force'],
@@ -7136,7 +7137,7 @@ async function ensureDeno() {
   } catch (e) {
     jsRuntimeState = { status: 'missing', source: null, version: null, error: e.message };
     slog('js-runtime: could not set up Deno for yt-dlp: ' + e.message + ' - YouTube downloads may hit 403s');
-    report('ytdlp.js-runtime-failed', e, {});
+    if (selfRepairFailureKind(e) === 'other') report('ytdlp.js-runtime-failed', e, {});
   } finally {
     _denoBusy = false;
   }
@@ -7206,6 +7207,20 @@ function pickFfmpegAssets(assets) {
     sums: list.find((a) => a && a.name === 'checksums.sha256') || null,
   };
 }
+// Why a download failed, so the notice says what to do and only real bugs
+// are reported (an offline PC is not a bug):
+//   'offline' no connection, or the download timed out / stalled
+//   'busy'    GitHub refused or failed (rate limit 403/429, 5xx)
+//   'disk'    no room for the download
+//   'other'   anything else - reported
+function selfRepairFailureKind(e) {
+  const s = [e && e.name, e && e.message, e && e.code, e && e.cause && e.cause.code, e && e.cause && e.cause.message, typeof e === 'string' ? e : '']
+    .filter(Boolean).join(' ');
+  if (/ENOSPC|not enough free space/i.test(s)) return 'disk';
+  if (/HTTP (403|429|5\d\d)|check-failed|rate limit/i.test(s)) return 'busy';
+  if (/fetch failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|UND_ERR|socket hang up|TimeoutError|aborted due to timeout|operation was aborted|download stalled/i.test(s)) return 'offline';
+  return 'other';
+}
 // ─── END SELF REPAIR CORE ───
 
 const USER_TOOL = (name) => path.join(USER_BIN, name + (process.platform === 'win32' ? '.exe' : ''));
@@ -7221,32 +7236,61 @@ const _selfRepairFailedAt = {};
 function freeGbOf(dir) {
   try { const s = fs.statfsSync(dir); return (s.bavail * s.bsize) / 1073741824; } catch { return null; }
 }
+// A repair download step: a time limit (a dead connection must not leave a
+// repair "running" forever) and a refused answer is an error, not JSON.
+async function repairFetch(url, ms) {
+  const r = await fetch(url, { headers: { 'User-Agent': 'freqphull-repair' }, signal: AbortSignal.timeout(ms || 30000) });
+  if (!r.ok) throw new Error('HTTP ' + r.status + ' from ' + new URL(url).host);
+  return r;
+}
+const _selfRepairPct = {};   // problem key -> last download percent (Repair center)
 
 // ffmpeg + ffprobe from BtbN's Windows build into <userData>\bin, checked
 // against the published SHA-256. About 196 MB.
 async function repairFfmpeg(progress) {
   if (process.platform !== 'win32') throw new Error('automatic ffmpeg repair is Windows-only');
-  const rel = await fetch('https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest', { headers: { 'User-Agent': 'freqphull-repair' } }).then((r) => r.json());
+  // The zip (~196 MB) and its unpacked files (~600 MB) go to the temp
+  // folder; the two tools (~400 MB) to the app's data folder.
+  for (const [dir, need] of [[os.tmpdir(), 1], [DATA, 0.5]]) {
+    const free = freeGbOf(dir);
+    if (free != null && free < need) throw new Error('not enough free space for the ffmpeg download (' + free.toFixed(1) + ' GB free on ' + path.parse(dir).root + ', about ' + need + ' GB needed)');
+  }
+  const rel = await (await repairFetch('https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest', 30000)).json();
   const { zip, sums } = pickFfmpegAssets(rel && rel.assets);
   if (!zip || !sums) throw new Error('the ffmpeg download was not found');
-  const expected = checksumFor(await fetch(sums.browser_download_url, { headers: { 'User-Agent': 'freqphull-repair' } }).then((r) => r.text()), zip.name);
+  const expected = checksumFor(await (await repairFetch(sums.browser_download_url, 30000)).text(), zip.name);
   if (!expected) throw new Error('no published checksum for ' + zip.name);
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'freqphull-ffmpeg-'));
+  // No overall time limit (a slow line may need many minutes for 196 MB),
+  // but a download that stops sending for a minute is given up.
+  const ac = new AbortController();
+  let stall = null;
+  const arm = () => { clearTimeout(stall); stall = setTimeout(() => ac.abort(new Error('download stalled (no data for 60 s)')), 60000); };
   try {
     const zipPath = path.join(work, zip.name);
-    const resp = await fetch(zip.browser_download_url, { headers: { 'User-Agent': 'freqphull-repair' } });
+    arm();
+    const resp = await fetch(zip.browser_download_url, { headers: { 'User-Agent': 'freqphull-repair' }, signal: ac.signal });
     if (!resp.ok || !resp.body) throw new Error('download failed (HTTP ' + resp.status + ')');
     const total = Number(resp.headers.get('content-length')) || zip.size || 0;
     const out = fs.createWriteStream(zipPath);
     const hash = require('crypto').createHash('sha256');
     let got = 0, lastPct = -10;
-    for await (const chunk of resp.body) {
-      const b = Buffer.from(chunk);
-      hash.update(b); got += b.length;
-      if (!out.write(b)) await new Promise((r) => out.once('drain', r));
-      const pct = total ? Math.floor(100 * got / total) : 0;
-      if (pct >= lastPct + 10) { lastPct = pct; try { progress(pct); } catch {} }
-    }
+    try {
+      for await (const chunk of resp.body) {
+        arm();
+        const b = Buffer.from(chunk);
+        hash.update(b); got += b.length;
+        if (!out.write(b)) await new Promise((r) => out.once('drain', r));
+        const pct = total ? Math.floor(100 * got / total) : 0;
+        if (pct >= lastPct + 10) { lastPct = pct; try { progress(pct); } catch {} }
+      }
+    } catch (e) {
+      // closed before the temp folder is removed (Windows will not delete an open file)
+      out.destroy();
+      await new Promise((r) => (out.closed ? r() : out.once('close', r)));
+      throw (ac.signal.aborted && ac.signal.reason instanceof Error) ? ac.signal.reason : e;
+    } finally { clearTimeout(stall); }
+    if (lastPct < 100) { try { progress(100); } catch {} }   // 10 % steps can end at 93 %
     await new Promise((r, j) => out.end((e) => (e ? j(e) : r())));
     if (hash.digest('hex') !== expected) throw new Error('checksum mismatch - download discarded');
     // Windows 10+ ships tar.exe (bsdtar), which reads zip files. By full
@@ -7264,6 +7308,7 @@ async function repairFfmpeg(progress) {
       fs.renameSync(dest + '.new', dest);
     }
   } finally {
+    clearTimeout(stall);
     try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
   }
 }
@@ -7285,11 +7330,14 @@ async function runSelfRepair(p, origin) {
   send('start');
   try {
     if ((p.id === 'tool-missing' || p.id === 'tool-blocked') && p.tool === 'yt-dlp') {
+      // A check already running (startup / daily) would make this call
+      // return at once with nothing downloaded: a false "failed". Wait for it.
+      for (let i = 0; i < 240 && ytdlpUpdateState.checking; i++) await new Promise((r) => setTimeout(r, 500));
       const st = await checkAndUpdateYtdlp(true);
       if (!fs.existsSync(USER_YTDLP)) throw new Error(String(st.lastResult || 'download failed'));
       _userYtdlpPreferred = true;
     } else if (p.id === 'tool-missing' || p.id === 'tool-blocked') {
-      await repairFfmpeg((pct) => send('progress', { pct }));
+      await repairFfmpeg((pct) => { _selfRepairPct[key] = pct; send('progress', { pct }); });
     } else if (p.id === 'js-runtime') {
       const st = await ensureDeno();
       if (!st || st.status !== 'ok') throw new Error((st && st.error) || 'the YouTube helper could not be installed');
@@ -7303,12 +7351,15 @@ async function runSelfRepair(p, origin) {
     slog('self-repair: ' + p.id + (p.tool ? ' (' + p.tool + ')' : '') + ' - fixed');
     send('done');
   } catch (e) {
-    slog('self-repair: ' + p.id + (p.tool ? ' (' + p.tool + ')' : '') + ' - failed: ' + e.message);
+    const kind = selfRepairFailureKind(e);
+    slog('self-repair: ' + p.id + (p.tool ? ' (' + p.tool + ')' : '') + ' - failed (' + kind + '): ' + e.message);
     _selfRepairFailedAt[key] = Date.now();
-    report('self-repair.failed', e, { problem: p.id, tool: p.tool || null, origin });
-    send('failed', { error: String(e.message || e).slice(0, 200) });
+    // Offline, GitHub busy, drive full: the notice says what to do; not a bug.
+    if (kind === 'other') report('self-repair.failed', e, { problem: p.id, tool: p.tool || null, origin });
+    send('failed', { error: String(e.message || e).slice(0, 200), kind });
   } finally {
     _selfRepairRunning.delete(key);
+    delete _selfRepairPct[key];
   }
 }
 
@@ -7368,11 +7419,12 @@ function toolStatus(name) {
   const p = binResolve(name);
   const ok = path.isAbsolute(p) && fs.existsSync(p);
   const blocked = ok && toolBlockedRecently(name);
-  const running = [..._selfRepairRunning].some((k) => k.endsWith(':' + name) || (name === 'ffprobe' && k.endsWith(':ffmpeg')));
+  const runKey = [..._selfRepairRunning].find((k) => k.endsWith(':' + name) || (name === 'ffprobe' && k.endsWith(':ffmpeg')));
   const source = !ok ? 'none'
     : p.startsWith(USER_BIN) ? 'repaired'
     : (PORTABLE_RESCUE_DIR && p.startsWith(PORTABLE_RESCUE_DIR)) ? 'rescued' : 'bundled';
-  return { state: running ? 'repairing' : !ok ? 'missing' : blocked ? 'blocked' : 'ok', source, path: ok ? p : null };
+  const pct = runKey && typeof _selfRepairPct[runKey] === 'number' ? _selfRepairPct[runKey] : null;
+  return { state: runKey ? 'repairing' : !ok ? 'missing' : blocked ? 'blocked' : 'ok', source, path: ok ? p : null, pct };
 }
 app.get('/repair/status', (req, res) => {
   const tools = {};

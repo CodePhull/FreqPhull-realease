@@ -1940,11 +1940,19 @@ function selfRepairNotice(d, tr) {
   // Replacement functions, so a '$&' in an error message is not expanded.
   const fill = (k) => String(tr(k) || k).replace('{tool}', () => tool)
     .replace('{gb}', () => (d && d.freeGb != null ? String(d.freeGb).replace('.', tr('srDecimal') || '.') : '?'))
-    .replace('{error}', () => (d && d.error ? String(d.error) : ''));
+    .replace('{error}', () => (d && d.error ? String(d.error) : ''))
+    .replace('{what}', () => (d && d.id === 'js-runtime' ? String(tr('srWhatJs') || 'srWhatJs') : tool));
   const st = d && d.state, id = d && d.id;
+  // A failure is a warning, not an error: the server already reported the
+  // ones that are bugs (kind 'other'), and an 'err' notice is reported again.
+  if (st === 'failed') {
+    const k = d && d.kind;
+    if (k === 'disk') return { text: fill('srFailedDisk'), type: 'warn', ms: 0, action: 'storage', label: fill('srBtnStorage') };
+    const key = k === 'offline' ? 'srFailedOffline' : k === 'busy' ? 'srFailedBusy' : id === 'js-runtime' ? 'srFailedJs' : 'srFailedTool';
+    return { text: fill(key), type: 'warn', ms: 0, action: 'retry', label: fill('srBtnRetry') };
+  }
   if (st === 'start') return { text: fill(id === 'js-runtime' ? 'srStartJs' : id === 'tool-blocked' ? 'srStartBlocked' : tool === 'ffmpeg' ? 'srStartFfmpeg' : 'srStartTool'), type: 'info', ms: 8000, action: null, label: null };
   if (st === 'done') return { text: fill(id === 'js-runtime' ? 'srDoneJs' : 'srDoneTool'), type: 'done', ms: 9000, action: null, label: null };
-  if (st === 'failed') return { text: fill(id === 'js-runtime' ? 'srFailedJs' : 'srFailedTool'), type: 'err', ms: 0, action: 'retry', label: fill('srBtnRetry') };
   if (st === 'advice' && id === 'disk-low') return { text: fill('srDiskLow'), type: 'warn', ms: 0, action: 'storage', label: fill('srBtnStorage') };
   if (st === 'advice' && id === 'antivirus') return { text: fill('srAntivirus'), type: 'warn', ms: 0, action: 'security', label: fill('srBtnSecurity') };
   return null;   // 'progress' and anything unknown: no toast
@@ -1961,7 +1969,7 @@ function runSelfRepairNow(btn) {
 function showSelfRepairNotice(d) {
   // An open Repair center follows along (repairing -> fixed / failed).
   const rcOpen = document.getElementById('repair-center-modal');
-  if (rcOpen && rcOpen.style.display !== 'none' && d && (d.state === 'start' || d.state === 'done' || d.state === 'failed')) renderRepairCenter();
+  if (rcOpen && rcOpen.style.display !== 'none' && d && (d.state === 'start' || d.state === 'done' || d.state === 'failed' || d.state === 'progress')) renderRepairCenter(d.state === 'progress');
   const n = selfRepairNotice(d, t);
   if (!n) return;
   let onClick = null;
@@ -2006,7 +2014,7 @@ function repairCenterModel(st, tr) {
   for (const name of ['yt-dlp', 'ffmpeg', 'ffprobe']) {
     const tl = tools[name] || { state: 'missing' };
     const it = { id: 'tool-' + name, title: name + ' - ' + T('rcUse_' + name.replace('-', '')), state: 'ok', detail: '', fixes: [] };
-    if (tl.state === 'repairing') { it.state = 'busy'; it.detail = T('rcRepairing'); }
+    if (tl.state === 'repairing') { it.state = 'busy'; it.detail = typeof tl.pct === 'number' ? T('rcRepairingPct', { pct: tl.pct }) : T('rcRepairing'); }
     else if (tl.state === 'ok') it.detail = T('rcSource_' + (tl.source || 'bundled'));
     else {
       it.state = 'problem';
@@ -2099,10 +2107,13 @@ function closeRepairCenter() {
   const m = document.getElementById('repair-center-modal');
   if (m) m.style.display = 'none';
 }
-async function renderRepairCenter() {
+async function renderRepairCenter(quiet) {
   const body = document.querySelector('#repair-center-modal .rc-body');
   if (!body) return;
-  body.textContent = t('rcChecking');
+  // quiet (a download percent): keep the page up while it refreshes, no
+  // "Checking…" flash and no jump to the top every 10%.
+  const scroll = body.scrollTop;
+  if (!quiet) body.textContent = t('rcChecking');
   try {
     _rcStatus = await _fetchJsonWithTimeout(API + '/repair/status', 15000);
     // An error answer ({ error }) must not read as "every tool missing".
@@ -2151,6 +2162,7 @@ async function renderRepairCenter() {
     }
     body.appendChild(box);
   }
+  if (quiet) body.scrollTop = scroll;
 }
 function _openEnginesSettings() {
   closeRepairCenter();
@@ -11984,6 +11996,10 @@ const T = {
     srDoneJs:'The YouTube helper is installed again. Try the download again.',
     srFailedTool:'Could not get {tool} back by itself ({error}). Check your internet connection, then press Try again.',
     srFailedJs:'Could not install the YouTube helper ({error}). Check your internet connection, then press Try again.',
+    srWhatJs:'the YouTube helper',
+    srFailedOffline:'Could not download {what}: no internet connection, or the download stopped. Check your connection, then press Try again.',
+    srFailedBusy:'Could not download {what}: GitHub, where it comes from, is busy or limiting downloads right now. Wait a few minutes, then press Try again.',
+    srFailedDisk:'Could not download {what}: the drive is too full (about 1 GB is needed). Free some space, then open All fixes and press Repair now.',
     srDiskLow:'Your drive is almost full ({gb} GB free). Downloads and analysis will fail until you free some space.',
     srAntivirus:'{tool} keeps getting removed or blocked, most likely by your antivirus. In Windows Security, restore it from Protection history and allow Freq.Phull. All fixes lists every other way to solve it.',
     srBtnRetry:'Try again',
@@ -12011,6 +12027,7 @@ const T = {
     rcSource_repaired:'Downloaded again by the repair.',
     rcSource_rescued:'Kept safe from the portable Temp folder.',
     rcRepairing:'Being repaired right now…',
+    rcRepairingPct:'Downloading a new copy… {pct}%',
     rcToolMissing:'{tool} is missing, so this part of the app cannot work.',
     rcToolBlocked:'{tool} is there but Windows will not let it start - an antivirus is the usual cause.',
     rcFixRepair:'Let Freq.Phull download it again by itself (checked against the official checksum).',
@@ -13163,6 +13180,10 @@ const T = {
     srDoneJs:"L'assistant YouTube est réinstallé. Relancez le téléchargement.",
     srFailedTool:'Impossible de récupérer {tool} automatiquement ({error}). Vérifiez votre connexion Internet, puis appuyez sur Réessayer.',
     srFailedJs:"Impossible d'installer l'assistant YouTube ({error}). Vérifiez votre connexion Internet, puis appuyez sur Réessayer.",
+    srWhatJs:"l'assistant YouTube",
+    srFailedOffline:'Impossible de télécharger {what} : pas de connexion Internet, ou le téléchargement s\'est arrêté. Vérifiez votre connexion, puis appuyez sur Réessayer.',
+    srFailedBusy:"Impossible de télécharger {what} : GitHub, d'où il provient, est surchargé ou limite les téléchargements en ce moment. Patientez quelques minutes, puis appuyez sur Réessayer.",
+    srFailedDisk:"Impossible de télécharger {what} : le disque est trop plein (environ 1 Go nécessaire). Libérez de l'espace, puis ouvrez « Toutes les solutions » et appuyez sur « Réparer maintenant ».",
     srDiskLow:"Votre disque est presque plein ({gb} Go libres). Les téléchargements et l'analyse échoueront tant que vous n'aurez pas libéré de l'espace.",
     srAntivirus:"{tool} est sans cesse supprimé ou bloqué, très probablement par votre antivirus. Dans Sécurité Windows, restaurez-le depuis l'historique de protection et autorisez Freq.Phull. Le bouton « Toutes les solutions » montre les autres façons de régler le problème.",
     srBtnRetry:'Réessayer',
@@ -13190,6 +13211,7 @@ const T = {
     rcSource_repaired:'Téléchargé à nouveau par la réparation.',
     rcSource_rescued:"Mis à l'abri du dossier Temp de la version portable.",
     rcRepairing:'Réparation en cours…',
+    rcRepairingPct:"Téléchargement d'une nouvelle copie… {pct} %",
     rcToolMissing:"{tool} est manquant : cette partie de l'application ne peut pas fonctionner.",
     rcToolBlocked:"{tool} est présent mais Windows l'empêche de démarrer - un antivirus en est la cause habituelle.",
     rcFixRepair:'Laisser Freq.Phull le télécharger à nouveau tout seul (vérifié avec la somme de contrôle officielle).',
@@ -17962,7 +17984,7 @@ const RB_AT_SCALES = ['chromatic', 'major', 'minor', 'harmonicMinor', 'melodicMi
 // report can be matched to the exact build unambiguously, no more
 // "it's from the new build" back-and-forth with no way to verify it.
 // Bump this string every time a build is delivered.
-const RB_BUILD_ID = 'r89';
+const RB_BUILD_ID = 'r90';
 try { rbLog('Topliner build: ' + RB_BUILD_ID); } catch (e) {}
 const NOTE_NAMES_RB = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 // Mirrors SCALE_INTERVALS in renderer/autotune-worklet.js exactly (that

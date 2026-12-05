@@ -96,6 +96,8 @@ const REPAIRED = 'C:\\U\\freqphull\\bin\\ffmpeg.exe';
 // ── 3. The repair runner, with the network and tools stubbed ──
 function runner(opts) {
   const events = [], reports = [];
+  // checking: a startup/daily check already running; it ends after opts.checkEndsAfter waits (never if null)
+  const ytState = { checking: !!opts.checking }; let waits = 0;
   const present = Object.assign({ 'yt-dlp': true, ffmpeg: true, ffprobe: true }, opts.present);
   let now = 1e12;
   const s = {
@@ -104,12 +106,13 @@ function runner(opts) {
     DATA: 'C:\\U', USER_BIN: 'C:\\U\\bin', USER_YTDLP: 'C:\\U\\bin\\yt-dlp.exe',
     fs: { existsSync: (p) => (p === 'C:\\U\\bin\\yt-dlp.exe' ? present['yt-dlp'] : true), statfsSync: () => ({ bavail: (opts.freeGb || 50) * 1073741824, bsize: 1 }) },
     binResolve: (n) => (present[n] ? 'C:\\bin\\' + n + '.exe' : n),
-    jsRuntimeState: { status: 'ok' },
+    jsRuntimeState: { status: 'ok' }, ytdlpUpdateState: ytState,
     broadcastEvent: (type, d) => events.push(type + ':' + d.id + ':' + (d.tool || '') + ':' + d.state),
     slog() {}, report: (c) => reports.push(c),
-    checkAndUpdateYtdlp: async () => { if (opts.ytdlpFails) return { lastResult: 'offline' }; present['yt-dlp'] = true; return {}; },
+    // like the real one: while a check runs, it returns at once with nothing downloaded
+    checkAndUpdateYtdlp: async () => { if (ytState.checking) return { lastResult: null }; if (opts.ytdlpFails) return { lastResult: 'offline' }; present['yt-dlp'] = true; return {}; },
     ensureDeno: async () => ({ status: 'ok' }),
-    setTimeout: (fn) => fn(),
+    setTimeout: (fn) => { waits++; if (opts.checkEndsAfter != null && waits >= opts.checkEndsAfter) ytState.checking = false; fn(); },
   };
   vm.createContext(s);
   vm.runInContext(cut(server, '// ─── BEGIN SELF REPAIR CORE ───', "app.get('/repair/status'") +
@@ -162,6 +165,14 @@ const flush = () => new Promise((r) => setImmediate(r));
     check('...but a failed install is repaired', r.events.join(',') === 'self-repair:js-runtime::start,self-repair:js-runtime::done', r.events.join(','));
   }
   {
+    const g = runner({ present: { 'yt-dlp': false }, checking: true, checkEndsAfter: null });
+    await g.s.check('startup'); await flush();
+    check('gate: a yt-dlp repair while the update check runs, and the check never ends -> "failed" (the stub returns at once, like the real one)', g.events.join(',').endsWith(':failed'), g.events.join(','));
+    const w = runner({ present: { 'yt-dlp': false }, checking: true, checkEndsAfter: 3 });
+    await w.s.check('startup'); await flush();
+    check('a yt-dlp repair while the update check runs waits for it, then downloads (no false "failed")', w.events.join(',') === 'self-repair:tool-missing:yt-dlp:start,self-repair:tool-missing:yt-dlp:done', w.events.join(','));
+  }
+  {
     const r = runner({ freeGb: 0.3 });
     await r.s.check('startup'); await flush();
     check('drive almost full: advice', r.events.join(',') === 'self-repair:disk-low::advice', r.events.join(','));
@@ -191,7 +202,7 @@ const flush = () => new Promise((r) => setImmediate(r));
     const done = n({ id: 'tool-missing', tool: 'yt-dlp', state: 'done' });
     check(lang + ': full drive -> stays up, button opens Storage settings', disk.action === 'storage' && disk.ms === 0 && disk.text.includes(lang === 'fr' ? '0,2' : '0.2') && disk.label === D.srBtnStorage);
     check(lang + ': antivirus -> stays up, button opens Windows Security, names the tool', av.action === 'security' && av.ms === 0 && av.text.startsWith('yt-dlp') && av.label === D.srBtnSecurity);
-    check(lang + ': failed -> error with Try again and the reason', fail.type === 'err' && fail.action === 'retry' && fail.text.includes('offline') && fail.text.includes('ffmpeg'));
+    check(lang + ': failed -> a warning (not reported a second time) with Try again and the reason', fail.type === 'warn' && fail.action === 'retry' && fail.text.includes('offline') && fail.text.includes('ffmpeg'));
     check(lang + ': repairing / fixed -> short notices, no button', start.type === 'info' && !start.action && done.type === 'done' && !done.action && done.ms > 0);
     check(lang + ': no placeholder left in any text', [disk, av, fail, start, done].every((x) => !/\{\w+\}/.test(x.text)));
   }
@@ -258,13 +269,13 @@ const flush = () => new Promise((r) => setImmediate(r));
     check(lang + ': no placeholder or missing text anywhere', worst.items.concat(good.items).every((i) => ![i.title, i.detail].concat(i.fixes.map((f) => f.text), i.fixes.flatMap((f) => f.buttons.map((b) => b.label))).some((x) => /\{\w+\}|undefined|^(rc|sr)[A-Z]/.test(x))));
   }
   check('the outside links are fixed https pages (yt-dlp, ffmpeg, Deno, the Freq.Phull installer)', Object.values(rc.P).every((u) => /^https:\/\/(github\.com\/(yt-dlp|BtbN|CodePhull)\/|deno\.com\/)/.test(u)) && Object.keys(rc.P).length === 4);
-  const rend = cut(app, 'async function renderRepairCenter()', '\nfunction _openEnginesSettings');
+  const rend = cut(app, 'async function renderRepairCenter(', '\nfunction _openEnginesSettings');
   check('the Repair center puts status text on the page with textContent only (paths and errors cannot inject HTML)', !/innerHTML/.test(rend) && /textContent = f\.text/.test(rend));
   check('an error answer from the backend is not shown as "every tool missing", and Repair everything does not say "Nothing to repair" on one',
     /if \(!_rcStatus \|\| typeof _rcStatus\.tools !== 'object'\) throw/.test(rend)
     && /fetch\(API \+ '\/repair\/run', \{ method: 'POST' \}\)\.then\(\(r\) => \{ if \(!r\.ok\) throw/.test(app));
   check('an open Repair center follows a repair as it runs; Esc closes it',
-    /if \(rcOpen && rcOpen\.style\.display !== 'none' && d && \(d\.state === 'start' \|\| d\.state === 'done' \|\| d\.state === 'failed'\)\) renderRepairCenter\(\);/.test(app)
+    /if \(rcOpen && rcOpen\.style\.display !== 'none' && d && \(d\.state === 'start' \|\| d\.state === 'done' \|\| d\.state === 'failed' \|\| d\.state === 'progress'\)\) renderRepairCenter\(d\.state === 'progress'\);/.test(app)
     && /ev\.key === 'Escape' && modal\.style\.display !== 'none'\) closeRepairCenter\(\)/.test(app));
   {
     const nb2 = {}; vm.createContext(nb2);
@@ -276,7 +287,7 @@ const flush = () => new Promise((r) => setImmediate(r));
     // server: what each tool's state is
     const s3 = { path: path.win32, fs: { existsSync: (p) => !/missing/.test(p) }, USER_BIN: 'C:\\U\\bin', PORTABLE_RESCUE_DIR: 'C:\\U\\portable-files\\x', Date: { now: () => 5e9 } };
     vm.createContext(s3);
-    vm.runInContext('const _selfRepairRunning = new Set(RUN); const _toolBlockedAt = BLK; const TOOL_BLOCKED_MS = 3600e3; function binResolve(n) { return PATHS[n]; }\n' + cut(server, 'function toolBlockedRecently(name) {', '\nfunction scheduleSelfRepair(') + '\n' + cut(server, 'function toolStatus(name) {', "\napp.get('/repair/status'") + '\nthis.ts = toolStatus;',
+    vm.runInContext('const _selfRepairPct = {}; const _selfRepairRunning = new Set(RUN); const _toolBlockedAt = BLK; const TOOL_BLOCKED_MS = 3600e3; function binResolve(n) { return PATHS[n]; }\n' + cut(server, 'function toolBlockedRecently(name) {', '\nfunction scheduleSelfRepair(') + '\n' + cut(server, 'function toolStatus(name) {', "\napp.get('/repair/status'") + '\nthis.ts = toolStatus;',
       Object.assign(s3, { RUN: ['tool-missing:ffmpeg'], BLK: { 'yt-dlp': { at: 5e9 - 60e3, path: 'C:\\app\\bin\\yt-dlp.exe' }, ffmpeg: { at: 5e9 - 60e3, path: 'C:\\app\\bin\\ffmpeg.exe' } }, PATHS: { 'yt-dlp': 'C:\\app\\bin\\yt-dlp.exe', ffmpeg: 'C:\\U\\bin\\ffmpeg.exe', ffprobe: 'ffprobe-missing', deno: 'C:\\U\\portable-files\\x\\bin\\deno.exe' } }));
     const st = (n) => JSON.stringify(s3.ts(n));
     check('server: a tool that would not start in the last hour is "blocked"', JSON.parse(st('yt-dlp')).state === 'blocked');

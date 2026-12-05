@@ -1,6 +1,6 @@
 {
   "name": "freqphull",
-  "version": "0.7.49",
+  "version": "0.7.50",
   "description": "Freq.Phull",
   "main": "main.js",
   "scripts": {
